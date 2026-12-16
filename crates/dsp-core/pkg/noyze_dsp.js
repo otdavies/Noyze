@@ -1,14 +1,46 @@
 /* @ts-self-types="./noyze_dsp.d.ts" */
 
 /**
- * Get default chain config as JSON
+ * Measures tempo, beat grid, downbeat and loudness of a source.
+ * `right` may be empty for mono. `bpm_hint` > 0 forces the tempo (user correction).
+ * @param {Float32Array} left
+ * @param {Float32Array} right
+ * @param {number} sample_rate
+ * @param {number} bpm_hint
  * @returns {string}
  */
-export function default_config() {
+export function analyze(left, right, sample_rate, bpm_hint) {
+    let deferred4_0;
+    let deferred4_1;
+    try {
+        const ptr0 = passArrayF32ToWasm0(left, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ptr1 = passArrayF32ToWasm0(right, wasm.__wbindgen_malloc);
+        const len1 = WASM_VECTOR_LEN;
+        const ret = wasm.analyze(ptr0, len0, ptr1, len1, sample_rate, bpm_hint);
+        var ptr3 = ret[0];
+        var len3 = ret[1];
+        if (ret[3]) {
+            ptr3 = 0; len3 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred4_0 = ptr3;
+        deferred4_1 = len3;
+        return getStringFromWasm0(ptr3, len3);
+    } finally {
+        wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
+    }
+}
+
+/**
+ * JSON measurements (loudness, true peak, gain reduction, output beat grid) of the last render.
+ * @returns {string}
+ */
+export function last_report() {
     let deferred1_0;
     let deferred1_1;
     try {
-        const ret = wasm.default_config();
+        const ret = wasm.last_report();
         deferred1_0 = ret[0];
         deferred1_1 = ret[1];
         return getStringFromWasm0(ret[0], ret[1]);
@@ -18,126 +50,44 @@ export function default_config() {
 }
 
 /**
- * Interleave mono to stereo and normalize. Used when no stereo effects needed.
- * @param {Float32Array} out
- * @returns {Float32Array}
- */
-export function finalize_mono(out) {
-    const ptr0 = passArrayF32ToWasm0(out, wasm.__wbindgen_malloc);
-    const len0 = WASM_VECTOR_LEN;
-    const ret = wasm.finalize_mono(ptr0, len0);
-    var v2 = getArrayF32FromWasm0(ret[0], ret[1]).slice();
-    wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
-    return v2;
-}
-
-/**
- * Apply stereo effects (e.g., stereo widen) to two pre-processed channels.
- * Returns interleaved stereo output [L,R,L,R,...], normalized to 0.98 peak.
- * @param {Float32Array} out_l
- * @param {Float32Array} out_r
+ * Renders the chain. Returns interleaved stereo `[L, R, L, R, ...]`.
+ * `progress` is called as `progress(stageName, fraction)`; the render's
+ * measurements are available from `last_report()` afterwards.
+ * `inputs_id` names the source/reference pair: renders with the same id reuse
+ * cached upstream segments whose settings did not change ("" disables caching).
+ * @param {Float32Array} left
+ * @param {Float32Array} right
+ * @param {Float32Array} ref_left
+ * @param {Float32Array} ref_right
  * @param {number} sample_rate
  * @param {string} config_json
+ * @param {string} analysis_json
+ * @param {string} inputs_id
+ * @param {Function} progress
  * @returns {Float32Array}
  */
-export function finalize_stereo(out_l, out_r, sample_rate, config_json) {
-    const ptr0 = passArrayF32ToWasm0(out_l, wasm.__wbindgen_malloc);
+export function process(left, right, ref_left, ref_right, sample_rate, config_json, analysis_json, inputs_id, progress) {
+    const ptr0 = passArrayF32ToWasm0(left, wasm.__wbindgen_malloc);
     const len0 = WASM_VECTOR_LEN;
-    const ptr1 = passArrayF32ToWasm0(out_r, wasm.__wbindgen_malloc);
+    const ptr1 = passArrayF32ToWasm0(right, wasm.__wbindgen_malloc);
     const len1 = WASM_VECTOR_LEN;
-    const ptr2 = passStringToWasm0(config_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const ptr2 = passArrayF32ToWasm0(ref_left, wasm.__wbindgen_malloc);
     const len2 = WASM_VECTOR_LEN;
-    const ret = wasm.finalize_stereo(ptr0, len0, ptr1, len1, sample_rate, ptr2, len2);
-    var v4 = getArrayF32FromWasm0(ret[0], ret[1]).slice();
-    wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
-    return v4;
-}
-
-/**
- * Legacy all-in-one API (kept for backwards compatibility).
- * @param {Float32Array} input_l
- * @param {Float32Array} input_r
- * @param {Float32Array} ref_l
- * @param {number} sample_rate
- * @param {string} config_json
- * @returns {Float32Array}
- */
-export function process_chain(input_l, input_r, ref_l, sample_rate, config_json) {
-    const ptr0 = passArrayF32ToWasm0(input_l, wasm.__wbindgen_malloc);
-    const len0 = WASM_VECTOR_LEN;
-    const ptr1 = passArrayF32ToWasm0(input_r, wasm.__wbindgen_malloc);
-    const len1 = WASM_VECTOR_LEN;
-    const ptr2 = passArrayF32ToWasm0(ref_l, wasm.__wbindgen_malloc);
-    const len2 = WASM_VECTOR_LEN;
-    const ptr3 = passStringToWasm0(config_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const ptr3 = passArrayF32ToWasm0(ref_right, wasm.__wbindgen_malloc);
     const len3 = WASM_VECTOR_LEN;
-    const ret = wasm.process_chain(ptr0, len0, ptr1, len1, ptr2, len2, sample_rate, ptr3, len3);
-    var v5 = getArrayF32FromWasm0(ret[0], ret[1]).slice();
+    const ptr4 = passStringToWasm0(config_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len4 = WASM_VECTOR_LEN;
+    const ptr5 = passStringToWasm0(analysis_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len5 = WASM_VECTOR_LEN;
+    const ptr6 = passStringToWasm0(inputs_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len6 = WASM_VECTOR_LEN;
+    const ret = wasm.process(ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, sample_rate, ptr4, len4, ptr5, len5, ptr6, len6, progress);
+    if (ret[3]) {
+        throw takeFromExternrefTable0(ret[2]);
+    }
+    var v8 = getArrayF32FromWasm0(ret[0], ret[1]).slice();
     wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
-    return v5;
-}
-
-/**
- * Phase 2: FX effects (reshape, reverb, saturate, etc.) on a chunk.
- * Caller should provide overlap at boundaries for STFT effects.
- * @param {Float32Array} samples
- * @param {number} sample_rate
- * @param {string} config_json
- * @returns {Float32Array}
- */
-export function process_fx_chunk(samples, sample_rate, config_json) {
-    const ptr0 = passArrayF32ToWasm0(samples, wasm.__wbindgen_malloc);
-    const len0 = WASM_VECTOR_LEN;
-    const ptr1 = passStringToWasm0(config_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-    const len1 = WASM_VECTOR_LEN;
-    const ret = wasm.process_fx_chunk(ptr0, len0, sample_rate, ptr1, len1);
-    var v3 = getArrayF32FromWasm0(ret[0], ret[1]).slice();
-    wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
-    return v3;
-}
-
-/**
- * Process a single mono channel through all enabled effects.
- * Returns processed samples (NOT normalized — caller handles final normalization).
- * @param {Float32Array} samples
- * @param {Float32Array} ref_l
- * @param {number} sample_rate
- * @param {string} config_json
- * @returns {Float32Array}
- */
-export function process_mono(samples, ref_l, sample_rate, config_json) {
-    const ptr0 = passArrayF32ToWasm0(samples, wasm.__wbindgen_malloc);
-    const len0 = WASM_VECTOR_LEN;
-    const ptr1 = passArrayF32ToWasm0(ref_l, wasm.__wbindgen_malloc);
-    const len1 = WASM_VECTOR_LEN;
-    const ptr2 = passStringToWasm0(config_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-    const len2 = WASM_VECTOR_LEN;
-    const ret = wasm.process_mono(ptr0, len0, ptr1, len1, sample_rate, ptr2, len2);
-    var v4 = getArrayF32FromWasm0(ret[0], ret[1]).slice();
-    wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
-    return v4;
-}
-
-/**
- * Phase 1: Structural effects (beats, warp, ref_warp, seamless_loop).
- * Must process the full buffer. Fast — O(n), no FFT.
- * @param {Float32Array} samples
- * @param {Float32Array} ref_l
- * @param {number} sample_rate
- * @param {string} config_json
- * @returns {Float32Array}
- */
-export function process_structural(samples, ref_l, sample_rate, config_json) {
-    const ptr0 = passArrayF32ToWasm0(samples, wasm.__wbindgen_malloc);
-    const len0 = WASM_VECTOR_LEN;
-    const ptr1 = passArrayF32ToWasm0(ref_l, wasm.__wbindgen_malloc);
-    const len1 = WASM_VECTOR_LEN;
-    const ptr2 = passStringToWasm0(config_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-    const len2 = WASM_VECTOR_LEN;
-    const ret = wasm.process_structural(ptr0, len0, ptr1, len1, sample_rate, ptr2, len2);
-    var v4 = getArrayF32FromWasm0(ret[0], ret[1]).slice();
-    wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
-    return v4;
+    return v8;
 }
 
 function __wbg_get_imports() {
@@ -146,10 +96,16 @@ function __wbg_get_imports() {
         __wbg___wbindgen_throw_6ddd609b62940d55: function(arg0, arg1) {
             throw new Error(getStringFromWasm0(arg0, arg1));
         },
-        __wbg_error_8d9a8e04cd1d3588: function(arg0) {
-            console.error(arg0);
+        __wbg_call_dcc2662fa17a72cf: function() { return handleError(function (arg0, arg1, arg2, arg3) {
+            const ret = arg0.call(arg1, arg2, arg3);
+            return ret;
+        }, arguments); },
+        __wbindgen_cast_0000000000000001: function(arg0) {
+            // Cast intrinsic for `F64 -> Externref`.
+            const ret = arg0;
+            return ret;
         },
-        __wbindgen_cast_0000000000000001: function(arg0, arg1) {
+        __wbindgen_cast_0000000000000002: function(arg0, arg1) {
             // Cast intrinsic for `Ref(String) -> Externref`.
             const ret = getStringFromWasm0(arg0, arg1);
             return ret;
@@ -168,6 +124,12 @@ function __wbg_get_imports() {
         __proto__: null,
         "./noyze_dsp_bg.js": import0,
     };
+}
+
+function addToExternrefTable0(obj) {
+    const idx = wasm.__externref_table_alloc();
+    wasm.__wbindgen_externrefs.set(idx, obj);
+    return idx;
 }
 
 function getArrayF32FromWasm0(ptr, len) {
@@ -194,6 +156,15 @@ function getUint8ArrayMemory0() {
         cachedUint8ArrayMemory0 = new Uint8Array(wasm.memory.buffer);
     }
     return cachedUint8ArrayMemory0;
+}
+
+function handleError(f, args) {
+    try {
+        return f.apply(this, args);
+    } catch (e) {
+        const idx = addToExternrefTable0(e);
+        wasm.__wbindgen_exn_store(idx);
+    }
 }
 
 function passArrayF32ToWasm0(arg, malloc) {
@@ -238,6 +209,12 @@ function passStringToWasm0(arg, malloc, realloc) {
 
     WASM_VECTOR_LEN = offset;
     return ptr;
+}
+
+function takeFromExternrefTable0(idx) {
+    const value = wasm.__wbindgen_externrefs.get(idx);
+    wasm.__externref_table_dealloc(idx);
+    return value;
 }
 
 let cachedTextDecoder = new TextDecoder('utf-8', { ignoreBOM: true, fatal: true });

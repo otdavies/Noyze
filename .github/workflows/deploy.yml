@@ -43,6 +43,9 @@ jobs:
           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-cargo-
 
+      - name: Test DSP (native)
+        run: cd crates/dsp-core && cargo test --release
+
       - name: Build WASM
         run: cd crates/dsp-core && wasm-pack build --target web --release
 

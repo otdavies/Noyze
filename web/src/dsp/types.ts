@@ -1,119 +1,39 @@
-export interface BeatsConfig {
-  reverseProb: number;
-  reorder: boolean;
-  halfTime: boolean;
-  stutter: boolean;
-  seed: number;
+import type { ChainConfig } from './effectRegistry';
+
+/** Source analysis from Rust `analyze` (tempo, beat grid, loudness). */
+export interface Analysis {
+  bpm: number;
+  confidence: number;
+  /** Beat positions in samples. */
+  beats: number[];
+  /** Index into `beats` of the first downbeat. */
+  downbeat: number;
+  lufs: number;
+  truePeakDb: number;
+  duration: number;
 }
 
-export interface ReshapeConfig {
-  spread: number;
-  center: number;
+/** Measurements of a render from Rust `last_report`. */
+export interface Report {
+  lufs: number;
+  truePeakDb: number;
+  gainReductionDb: number;
+  bpm: number;
+  beats: number[];
+  downbeat: number;
+  length: number;
 }
 
-export interface ReverbConfig {
-  size: number;
-  damping: number;
-  mix: number;
-}
+/** Messages to the DSP worker. The worker keeps the source and reference it was given. */
+export type ToWorker =
+  | { type: 'source'; left: Float32Array; right: Float32Array | null; sampleRate: number }
+  | { type: 'reference'; left: Float32Array | null; right: Float32Array | null }
+  | { type: 'analyze'; job: number; bpmHint: number }
+  | { type: 'render'; job: number; config: ChainConfig; analysis: Analysis };
 
-export interface WarpConfig {
-  rate: number;
-  grainMs: number;
-}
-
-export interface RefWarpConfig {
-  amount: number;
-}
-
-export interface SaturateConfig {
-  drive: number;
-  warmth: number;
-}
-
-export interface ExciteConfig {
-  freq: number;
-  amount: number;
-  tone: number;
-}
-
-export interface PunchConfig {
-  attack: number;
-  sustain: number;
-}
-
-export interface AutoEqConfig {
-  preset: string;
-  intensity: number;
-}
-
-export interface FpDisruptConfig {
-  strength: number;
-}
-
-export interface StereoWidenConfig {
-  width: number;
-}
-
-export interface SubBassConfig {
-  amount: number;
-  freq: number;
-}
-
-export interface TapeFlutterConfig {
-  rate: number;
-  depth: number;
-  mix: number;
-}
-
-export interface DeepenConfig {
-  amount: number;
-  freq: number;
-}
-
-export interface ChainConfig {
-  beats: BeatsConfig | null;
-  reshape: ReshapeConfig | null;
-  reverb: ReverbConfig | null;
-  warp: WarpConfig | null;
-  refWarp: RefWarpConfig | null;
-  saturate: SaturateConfig | null;
-  excite: ExciteConfig | null;
-  punch: PunchConfig | null;
-  autoEq: AutoEqConfig | null;
-  fpDisrupt: FpDisruptConfig | null;
-  stereoWiden: StereoWidenConfig | null;
-  subBass: SubBassConfig | null;
-  deepen: DeepenConfig | null;
-  tapeFlutter: TapeFlutterConfig | null;
-  seamlessLoop: boolean;
-}
-
-export type VibeName =
-  | 'Polished Shift'
-  | 'Warm Tape'
-  | 'Section Rework'
-  | 'Punch Up'
-  | 'Dream Hall'
-  | 'Ghost Touch'
-  | 'Cinematic Slow';
-
-export function defaultConfig(): ChainConfig {
-  return {
-    beats: null,
-    reshape: null,
-    reverb: null,
-    warp: null,
-    refWarp: null,
-    saturate: null,
-    excite: null,
-    punch: null,
-    autoEq: null,
-    fpDisrupt: null,
-    stereoWiden: null,
-    subBass: null,
-    deepen: null,
-    tapeFlutter: null,
-    seamlessLoop: false,
-  };
-}
+export type FromWorker =
+  | { type: 'ready' }
+  | { type: 'analysis'; job: number; analysis: Analysis }
+  | { type: 'progress'; job: number; stage: string; value: number }
+  | { type: 'result'; job: number; output: Float32Array; sampleRate: number; report: Report; ms: number }
+  | { type: 'error'; job: number; message: string };

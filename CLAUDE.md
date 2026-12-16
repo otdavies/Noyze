@@ -1,210 +1,134 @@
-# CLAUDE.md — Noyze Audio Workbench
+# CLAUDE.md — Noyze
 
 ## What This Is
 
-Noyze is a browser-based audio effects processor. Rust DSP compiled to WASM handles the heavy lifting; React renders the UI. Audio goes in, gets processed through a configurable effect chain, comes out the other side.
+Noyze is a browser audio workbench. Load a track; it detects tempo, beat grid, downbeat and loudness. Then change its BPM (pitch held, or tape-style), transpose it, rework its groove, shape its tone and space, and master it to a loudness target. Rust DSP compiled to WASM does all processing in a Web Worker; React renders the UI. Nothing is uploaded.
 
 **Live**: https://otdavies.github.io/Noyze/
 
-## Architecture (Three-Layer Stack)
+## Architecture
 
 ```
-┌─────────────────────────────────┐
-│  React UI (web/src/)            │  Components, state, playback
-├─────────────────────────────────┤
-│  Web Worker (web/src/dsp/)      │  Threading bridge, camelCase↔snake_case
-├─────────────────────────────────┤
-│  Rust/WASM (crates/dsp-core/)   │  DSP algorithms, effect chain
-└─────────────────────────────────┘
+┌──────────────────────────────────────────┐
+│ React UI (web/src/)                      │  App state, player, editors, meters
+├──────────────────────────────────────────┤
+│ DspClient (dsp/client.ts) ⇄ Worker       │  Coalesced renders, job ids, holds source
+├──────────────────────────────────────────┤
+│ Rust/WASM (crates/dsp-core/)             │  analyze(), process(), stage cache
+└──────────────────────────────────────────┘
 ```
 
-Data flows top-down: User loads audio → React decodes → Worker sends to WASM → WASM processes → Worker returns result → React plays/exports.
+Flow: file → `decodeAudioData` → `DspClient.setSource` (channels sent to the worker once) → `analyze` → Analysis. After that, every config change → `render(config, analysis)` → interleaved stereo + Report → `Player.setProcessed` (crossfaded in if playing, never autoplayed).
 
 ## Build & Run
 
 ```bash
-# WASM (must build first — web/ imports from crates/dsp-core/pkg/)
-cd crates/dsp-core && wasm-pack build --target web --release
-
-# Web dev server
+cd crates/dsp-core && cargo test --release          # native DSP tests (16)
+cd crates/dsp-core && wasm-pack build --target web --release   # web/ imports pkg/
 cd web && npm install && npm run dev
-
-# Tests
-cd web && npm test
-
-# Production build
-cd web && tsc && npm run build
+cd web && npm test                                  # registry, protocol, WAV, real-WASM contract
+cd web && npm run build                             # tsc + vite
+cargo test --release --test bench -- --ignored --nocapture   # 3-min benchmark
 ```
 
-**CI/CD**: GitHub Actions (`.github/workflows/deploy.yml`) builds WASM + web, runs tests, deploys to GitHub Pages on push to `claude/github-pages-setup-6wn9a`.
+**CI/CD**: `.github/workflows/deploy.yml` runs native tests, builds WASM, runs web tests, builds, and deploys to GitHub Pages on push to `main`.
 
 ## Critical Invariants
 
-These are the rules that keep the system correct. Violating any of these will cause bugs.
+### 1. The registry is the single source of truth (web side)
 
-### 1. Effect Registry Is the Single Source of Truth
+`web/src/dsp/effectRegistry.ts` defines every effect: id, section, parameter keys, ranges, defaults, display format, slider scaling, and summary. The UI, presets, vibes, validation (`normalizeConfig`) and the `ChainConfig` type all derive from it. **Registry order is processing order.**
 
-`web/src/dsp/effectRegistry.ts` drives everything: UI generation, parameter controls, categories, defaults. Do NOT hardcode effect-specific logic elsewhere. The UI, preset system, and randomizer all derive from the registry.
+### 2. Rust config structs mirror the registry exactly
 
-### 2. Three-Layer Effect Sync
+`crates/dsp-core/src/config.rs` has one struct per effect with **no defaults**: the registry always sends complete configs, and Rust rejects incomplete or mistyped ones instead of guessing. JSON is camelCase on both sides via `#[serde(rename_all = "camelCase")]`; there is no conversion layer. `web/src/test/contract.test.ts` parses `config.rs` and `pipeline.rs` and fails if names or order drift, and it renders every registry default through the real WASM build.
 
-Every effect must exist in exactly three places, kept in sync:
+### 3. null = disabled
 
-| Layer | Files | What to add |
-|-------|-------|-------------|
-| **Rust** | `effects/foo.rs`, `effects/mod.rs`, `configs.rs`, `registry.rs` | Processing fn, config struct, chain dispatch |
-| **TypeScript types** | `dsp/types.ts` | Config interface, ChainConfig field |
-| **Registry** | `dsp/effectRegistry.ts` | EffectDef entry with params, defaults, category |
+An effect is on when its `ChainConfig` field is an object and off when it is `null`. Never `undefined`, never "zeroed".
 
-If these diverge, configs will silently fail (Rust ignores unknown fields via serde, TS won't send fields that aren't in its types).
+### 4. Stereo-native, timing decided once
 
-### 3. camelCase ↔ snake_case Contract
+Audio is a `Stereo { l, r }` buffer end to end. Every time-domain decision is computed once and applied to both channels: beat edits, vocoder phase rotation, wow/flutter, and limiter gain. That keeps the stereo image intact. Mono input is duplicated, and output is always interleaved `[L,R,L,R,…]`.
 
-TypeScript uses `camelCase` (e.g., `subBass`, `grainMs`). Rust uses `snake_case` (e.g., `sub_bass`, `grain_ms`). The `toSnakeCase()` function in `worker.ts` bridges this automatically. **Never rename a TS config field without checking the Rust counterpart.** The mapping is mechanical: `fooBar` → `foo_bar`.
-
-### 4. Effect Processing Order
-
-The canonical order lives in `registry.rs::process_mono_chain`:
+### 5. Processing order lives in `pipeline.rs`
 
 ```
-Modifying:  beats → reshape → reverb → warp → ref_warp → sub_bass → tape_flutter
-Mastering:  saturate → excite → punch → auto_eq → fp_disrupt
-Flags:      seamless_loop
-Stereo:     stereo_widen (runs in finalize_stereo, after mono processing)
+TIME   (cached)  beats → tempo/pitch (one vocoder pass + one resample)
+TONE   (cached)  match → eq → sub → punch → saturate → air → glue → tape
+SPACE            delay → reverb → width   (tails rendered past the end)
+OUTPUT           loop → master  (or a −0.3 dBTP safety limiter when master is null)
 ```
 
-This order matters for audio quality. Structural effects (beats, warp) must come before spectral effects. Mastering must come after modifying. Normalization happens once at the very end.
+`StageCache` keeps the TIME and TONE results, keyed by inputs id + analysis + the relevant config sections. A reverb tweak does not re-run the time stretch.
 
-### 5. null = Disabled
+### 6. Level is managed once, at the end
 
-An effect is active when its ChainConfig field is a config object. It is disabled when the field is `null`. Not `undefined`, not zeroed params — `null`. This convention is consistent across TS, JSON serialization, and Rust (`Option<T>` maps to `null`).
+There is no peak normalization anywhere. Stages that change tone (saturate, glue, punch, reverb wet) are energy-matched to their input, so their knobs change character, not volume. Master sets BS.1770 integrated loudness (or keeps the source's) into a lookahead true-peak limiter. With master off, only a −0.3 dBTP safety limiter runs. Effects must never normalize their own output.
 
-### 6. Normalization Happens Once
+### 7. Timeline flows with the audio
 
-`interleave_and_normalize()` in `lib.rs` normalizes to **0.98 peak** after ALL processing. Individual effects must NOT normalize their output. This preserves relative dynamics through the chain and leaves headroom.
+`Analysis` holds bpm, beats (in samples), downbeat, lufs and true peak. The pipeline's `Timeline` is retimed by the tempo stage and cropped by loop, and the Report returns the output grid, so the waveform grid always matches what you hear. A tempo ratio is target BPM / detected BPM. Fixing a wrong detection re-analyzes with `bpmHint`.
 
-### 7. Generation Counter Prevents Stale Results
+### 8. Stale renders never show
 
-`jobGenRef` increments on each process request. The worker tags results with `_gen`. The app ignores results where `_gen !== jobGenRef.current`. This prevents race conditions when the user changes config rapidly.
+`DspClient` gives every request a job number. While a render runs, newer requests replace a single pending slot (latest wins). Results, progress and errors for anything but the latest job are dropped. A new source replaces the worker, which also clears the WASM cache.
 
-### 8. Interleaved Stereo Output
+### 9. Monitoring is not export
 
-WASM always returns `[L,R,L,R,...]` interleaved stereo `Float32Array`. Even mono input gets duplicated to stereo via `finalize_mono`. All downstream code (playback, visualization, export) depends on this format.
+Level-matched A/B (`LU Match`), mono and loop only affect the player's monitor path. Export writes the rendered buffer exactly: 24-bit or 16-bit with TPDF dither, or 32-bit float.
 
-### 9. Full-Buffer Processing
+## How to Add an Effect
 
-The current pipeline processes the entire audio buffer in one pass — no chunking. This is intentional: effects like reverb, beats, and warp need full-buffer context for state continuity. The two-phase API (`process_structural` + `process_fx_chunk`) exists for future streaming but isn't used yet.
+1. `crates/dsp-core/src/effects/foo.rs`: `pub fn process(st: &mut Stereo, sr: u32, cfg: &FooConfig, …)`. Process both channels and share any time-varying decision between them. Don't normalize.
+2. `effects/mod.rs`: `pub mod foo;`
+3. `config.rs`: `FooConfig` with `#[derive(Deserialize, Clone, Debug)]` and `#[serde(rename_all = "camelCase")]`, plus `pub foo: Option<FooConfig>` in `ChainConfig`.
+4. `pipeline.rs`: dispatch in the right segment, add `"foo"` to `STAGES`, and add it to `TONE_KEYS`/`TIME_KEYS` if it is in a cached segment.
+5. `web/src/dsp/effectRegistry.ts`: one entry, placed at its processing position, with every field of `FooConfig`.
+6. Run `cargo test --release` and `npm test`. The contract test tells you if anything disagrees.
 
-## How to Add a New Effect
+No UI code is needed: rack, editor, presets and validation all come from the registry. Custom editors (like the tempo editor) are opted into with `editor:`.
 
-Follow these steps in order. The system is designed so that adding one registry entry auto-generates the UI.
-
-1. **Rust implementation**: Create `crates/dsp-core/src/effects/your_effect.rs` with a `pub fn process_your_effect(samples: &[f32], sr: u32, /* params */) -> Vec<f32>` function
-2. **Rust module**: Add `pub mod your_effect;` to `effects/mod.rs`
-3. **Rust config**: Add a config struct to `configs.rs` with `#[derive(Serialize, Deserialize, Clone, Debug)]`
-4. **Rust registry**: Add `pub your_effect: Option<YourEffectConfig>` to `ChainConfig` in `registry.rs`, add dispatch in `process_mono_chain` in the correct position (modifying or mastering section), add `None` to `default_config()`
-5. **TS types**: Add interface to `types.ts`, add field to `ChainConfig`, add `null` to `defaultConfig()`
-6. **TS registry**: Add one `EffectDef` entry to `EFFECT_REGISTRY` in `effectRegistry.ts` — the UI, randomizer integration, and preset system all flow from this
-
-That's it. No UI component changes needed.
-
-## Code Conventions
-
-### Naming
-- **Constants**: `UPPER_SNAKE_CASE` (e.g., `EFFECT_REGISTRY`, `MODIFYING_IDS`)
-- **Functions**: `camelCase` in TS, `snake_case` in Rust
-- **Types/Interfaces**: `PascalCase` with `Config` suffix for effect configs
-- **Components**: `PascalCase` files and exports
-- **Props**: `PascalCase` with `Props` suffix
-
-### State Management
-- All app state lives in `App.tsx` via `useState` hooks — no external state library
-- Refs for non-rendered values: `useRef` for AudioContext, Worker, DOM nodes, timers
-- `useCallback` for all handlers passed as props
-- Config changes debounced at 300ms before triggering reprocessing
-
-### Styling
-- Tailwind CSS exclusively — no CSS modules, no styled-components
-- Custom CSS only in `styles/index.css` for range input sliders
-- Dark theme: `gray-950` background, `gray-200` text
-- Accent colors: `teal/cyan` for primary, `blue` for modifying badges, `amber` for mastering badges
-
-### Error Handling
-- Worker errors surface as dismissible banners via `errorMessage` state
-- WASM parse errors log to console and return input unchanged (graceful degradation)
-- Audio source teardown wrapped in try/catch for already-stopped sources
-
-## Testing
-
-**Framework**: Vitest (`web/src/dsp/processing.test.ts`)
-
-Tests verify:
-- Worker message protocol (process/result/error/progress)
-- Generation counter propagation
-- WASM init state handling (before/after ready)
-- Stereo and mono processing paths
-- Output validity (no NaN/Infinity)
-
-**Run**: `cd web && npm test` (also runs in CI)
-
-**When to add tests**: Any change to the worker protocol, message format, or processing pipeline should include a test update. Effect algorithm correctness is validated through listening tests (qualitative), but the plumbing must be tested.
-
-## Known Technical Debt
-
-1. **ChainConfig duplication**: `worker.ts` redeclares the `ChainConfig` interface instead of importing from `types.ts`. The `toSnakeCase()` bridge makes it work, but changes to config shape must be updated in both places.
-2. **Saturate sample rate**: `saturate.rs` uses hardcoded `dt = 1.0 / 44100.0` for its one-pole filter instead of the passed `sample_rate`. Works for 44.1kHz but would be wrong for 48kHz input.
-3. **Single `as any` cast**: `worker.ts:137` — `[result.output.buffer] as any` for Transferable. Minor but could be typed properly.
-
-## File Map (Key Files Only)
+## Code Map
 
 ```
-CLAUDE.md                              ← you are here
-web/
-  src/
-    App.tsx                            ← root component, all state, playback logic
-    dsp/
-      types.ts                         ← TypeScript config interfaces (ChainConfig)
-      effectRegistry.ts                ← SINGLE SOURCE OF TRUTH for effects
-      worker.ts                        ← Web Worker, WASM bridge, camelCase→snake_case
-      presets.ts                       ← factory + localStorage user presets
-      processing.test.ts               ← worker protocol tests
-    components/
-      Controls.tsx                     ← reusable primitives (Toggle, Slider, Select)
-      EffectControls.tsx               ← registry-driven effect UI generation
-      Randomizer.tsx                   ← vibe blending + random config generation
-      PresetBar.tsx                    ← preset load/save/navigate
-      Transport.tsx                    ← playback controls + WAV export
-      Waveform.tsx                     ← canvas waveform visualization
-crates/dsp-core/
-  src/
-    lib.rs                             ← WASM entry points (process_mono, finalize_*)
-    registry.rs                        ← ChainConfig struct, effect dispatch, processing order
-    configs.rs                         ← all effect config structs (Rust side)
-    fft_utils.rs                       ← STFT, FFT planner, Hann windowing
-    effects/                           ← one file per effect algorithm
-      mod.rs                           ← module declarations
-      beats.rs, reverb.rs, saturate.rs, etc.
-  pkg/                                 ← compiled WASM output (imported by web/)
+crates/dsp-core/src/
+  lib.rs           WASM entry: analyze, process (cache-aware), last_report
+  pipeline.rs      stage order, Timeline, StageCache, run_cached
+  config.rs        wire types: ChainConfig, effect configs, Analysis, Report
+  analysis.rs      onset flux → tempo (autocorr + prior) → Ellis DP beats → downbeat
+  audio.rs         Stereo buffer, dB helpers, fast log/exp, hermite, Rng
+  dsp/             biquad (RBJ, LR4), fft (realfft, convolution), loudness
+                   (BS.1770 + true peak), oversample (halfband), resample (polyphase sinc)
+  effects/         one file per effect; timepitch.rs is the phase-locked vocoder
+crates/dsp-core/tests/dsp.rs   bypass bit-exact, tempo accuracy, pitch, loudness, limiter, cache
+web/src/
+  App.tsx          all app state, render scheduling, shortcuts, layout
+  audio/player.ts  Web Audio graph: crossfaded voices, trims, mono fold, analysers
+  audio/wav.ts     WAV encoder with TPDF dither
+  dsp/effectRegistry.ts  SSoT for effects
+  dsp/client.ts    worker client (coalescing, job ids)
+  dsp/worker.ts    holds source/reference, calls WASM
+  dsp/vibes.ts     vibe specs → random rolls; factory presets are vibe centres
+  dsp/presets.ts   factory + localStorage presets (validated on load)
+  components/      Rack, EffectEditor, TempoEditor, Waveform, Meters, Transport, Library, Controls
+  hooks/useHistory.ts    undo/redo with drag coalescing
+  test/            registry, client protocol, WAV, WASM contract
 ```
 
-## Self-Reinforcing Rules
+## Conventions
 
-These patterns are designed so that following them naturally prevents bugs:
-
-1. **Registry-driven UI**: Adding an effect to `effectRegistry.ts` auto-generates its controls. You can't forget the UI.
-2. **Serde tolerance**: Rust's `ChainConfig` uses `Option<T>` for every effect. Missing fields deserialize as `None`, so old configs still work with new code.
-3. **Generation counter**: The `_gen` pattern means you can't accidentally show stale results, even under rapid config changes.
-4. **Debounced reprocessing**: The 300ms debounce in `App.tsx` means rapid slider changes don't flood the worker.
-5. **Graceful degradation**: WASM config parse errors return the input unchanged. Bad config never crashes — it just does nothing.
-6. **Normalization at the end**: By normalizing only once in `interleave_and_normalize`, you can't accidentally clip intermediate stages.
-7. **The checklist works**: The "How to Add a New Effect" section above is the exact checklist the codebase was built with. Following it guarantees a working effect.
+- All app-level state lives in `App.tsx`. Component-local state is for UI only (menus, typed values, tap timing).
+- Tailwind only. Palette and fonts (IBM Plex Sans/Mono, tabular numerals) are in `tailwind.config.ts`: graphite `ink-*`, mint for "on", amber for transport and attention, `hot` for overload. Corners are 4 px, surfaces flat.
+- Controls: drag (Shift = fine), click a value to type it, double-click to reset, arrow keys to nudge. Frequency and time parameters use log travel.
+- Shortcuts: Space play/pause, Home restart, A compare, L loop, M mono, T tap tempo, Ctrl+Z / Ctrl+Shift+Z.
+- Don't add dependencies without a reason. Runtime deps are React only; Rust uses serde, realfft, wasm-bindgen and js-sys.
+- On Windows, write Rust sources as UTF-8 with LF line endings. CR breaks doc comments.
 
 ## What NOT to Do
 
-- **Don't normalize inside effects** — only `interleave_and_normalize` does this
-- **Don't add React state outside App.tsx** for app-level concerns — component-local state for UI-only state is fine (e.g., PresetBar dropdown open state)
-- **Don't skip the registry** — if an effect isn't in `effectRegistry.ts`, the UI won't know about it
-- **Don't use `undefined` for disabled effects** — always `null`
-- **Don't change the interleaved output format** — playback, visualization, and export all depend on `[L,R,L,R,...]`
-- **Don't process on the main thread** — always use the Web Worker
-- **Don't add dependencies without justification** — this project intentionally has minimal deps (React, Tailwind, Vite, that's it)
+- Don't normalize inside effects, and don't process L and R with independent timing.
+- Don't give Rust config structs defaults or make fields optional. Fix the registry instead.
+- Don't use `undefined` for a disabled effect.
+- Don't process on the main thread.
+- Don't autoplay after an edit or a render.

@@ -1,257 +1,151 @@
-/// Beats — musical beat manipulation effect (Gross Beat / HalfTime style).
-///
-/// Operates on detected beat boundaries with four modes:
-///
-/// - **Half-time**: Varispeed replay at 0.5x (pitch drops — this IS the desired
-///   aesthetic, same as HalfTime by Cableguys / Gross Beat). Maintains original
-///   duration by playing only the first half of each beat at half speed.
-///
-/// - **Stutter**: Beat-grid-aligned slice repetition using musical subdivisions
-///   (1/2, 1/3, 1/4 beat). Per-repeat volume decay (-1dB) for natural feel.
-///   Raised-cosine fades at slice boundaries eliminate clicks.
-///
-/// - **Reverse**: Raw time-reversal within beat boundaries. The reversed envelope
-///   (decay→attack "swell") is the creative effect people want — it builds
-///   tension into the next beat.
-///
-/// - **Reorder**: Shuffle beat positions with 15ms equal-power crossfades.
+//! Beat-synced slicer: shuffle, reverse, stutter and half-speed on the beat grid.
+//!
+//! Every slice keeps its exact destination length, so the track's duration and
+//! grid never drift. Each output segment is rendered with a short overlapping
+//! handle read from the source, and neighbours are joined with complementary
+//! raised-cosine fades (untouched neighbours reconstruct the source exactly).
+//! Decisions are made once and applied to both channels.
 
-use crate::beat_detect::detect_onsets;
+use crate::audio::{hermite, raised_cosine, Rng, Stereo};
+use crate::config::BeatsConfig;
+use crate::pipeline::Timeline;
 
-struct Rng(u64);
-impl Rng {
-    fn new(seed: u64) -> Self { Self(seed.wrapping_add(1)) }
-    fn next(&mut self) -> f32 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        (self.0 & 0xFFFFFF) as f32 / 0xFFFFFF as f32
-    }
+#[derive(Clone, Copy, PartialEq)]
+enum Op {
+    Keep,
+    Reverse,
+    Stutter(usize),
+    Half,
 }
 
-/// Cubic Hermite interpolation for smooth reads at fractional buffer positions.
-#[inline(always)]
-fn hermite_interp(buf: &[f32], pos: f32) -> f32 {
-    let len = buf.len();
-    if len < 4 { return buf.get(pos as usize).copied().unwrap_or(0.0); }
-
-    let idx = pos.floor() as isize;
-    let frac = pos - pos.floor();
-
-    let get = |i: isize| -> f32 {
-        buf[i.rem_euclid(len as isize) as usize]
-    };
-
-    let y0 = get(idx - 1);
-    let y1 = get(idx);
-    let y2 = get(idx + 1);
-    let y3 = get(idx + 2);
-
-    let c0 = y1;
-    let c1 = 0.5 * (y2 - y0);
-    let c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
-    let c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);
-
-    ((c3 * frac + c2) * frac + c1) * frac + c0
+struct Segment {
+    dst: usize,
+    len: usize,
+    src: usize,
+    op: Op,
 }
 
-/// Apply a smooth raised-cosine fade to a buffer
-fn apply_fade(buf: &mut [f32], fade_in: usize, fade_out: usize) {
-    let len = buf.len();
-    let fi = fade_in.min(len / 2);
-    let fo = fade_out.min(len / 2);
-
-    for i in 0..fi {
-        let t = i as f32 / fi as f32;
-        buf[i] *= 0.5 * (1.0 - (std::f32::consts::PI * t).cos());
-    }
-    for i in 0..fo {
-        let idx = len - 1 - i;
-        let t = i as f32 / fo as f32;
-        buf[idx] *= 0.5 * (1.0 - (std::f32::consts::PI * t).cos());
-    }
-}
-
-/// Equal-power crossfade splice
-fn crossfade_splice(output: &mut Vec<f32>, new_segment: &[f32], fade_samples: usize) {
-    if output.is_empty() || fade_samples == 0 || new_segment.is_empty() {
-        output.extend_from_slice(new_segment);
-        return;
-    }
-
-    let overlap = fade_samples.min(output.len()).min(new_segment.len());
-    let out_start = output.len() - overlap;
-
-    for j in 0..overlap {
-        let t = j as f32 / overlap as f32;
-        let ga = (0.5 * std::f32::consts::PI * t).cos();
-        let gb = (0.5 * std::f32::consts::PI * t).sin();
-        output[out_start + j] = output[out_start + j] * ga + new_segment[j] * gb;
-    }
-    output.extend_from_slice(&new_segment[overlap..]);
-}
-
-/// Half-time a beat: play first half at 0.5x speed via varispeed.
-/// Output length = input length (maintains original duration).
-/// Pitch drops one octave — this is the desired aesthetic.
-fn halftime_beat(beat: &[f32]) -> Vec<f32> {
-    let out_len = beat.len();
-    let mut output = Vec::with_capacity(out_len);
-
-    for i in 0..out_len {
-        // Read at half speed: output position i maps to input position i*0.5
-        let read_pos = i as f32 * 0.5;
-        output.push(hermite_interp(beat, read_pos));
-    }
-    output
-}
-
-/// Reverse a beat with fade-in at the start (the reversed "swell into beat" effect).
-fn reverse_beat(beat: &[f32], fade_samples: usize) -> Vec<f32> {
-    let mut reversed: Vec<f32> = beat.iter().rev().copied().collect();
-    // Apply short fade-in to the start to avoid the abrupt reversed tail
-    apply_fade(&mut reversed, fade_samples, 0);
-    reversed
-}
-
-/// Generate a stutter pattern for a beat: repeat musical subdivisions with
-/// per-repeat volume decay and smooth fades at boundaries.
-fn stutter_beat(beat: &[f32], sample_rate: u32, rng: &mut Rng) -> Vec<f32> {
-    let len = beat.len();
-    if len < 128 { return beat.to_vec(); }
-
-    // Fast musical subdivisions: 1/8, 1/12, 1/16 of the beat for rapid-fire stutter
-    let subdivisions = [6, 8, 12, 16];
-    let sub_idx = (rng.next() * subdivisions.len() as f32) as usize;
-    let num_slices = subdivisions[sub_idx.min(subdivisions.len() - 1)];
-    let slice_len = len / num_slices;
-
-    if slice_len < 64 { return beat.to_vec(); }
-
-    // Pick source slice (weighted toward beat start for musicality — transient is there)
-    let source_slice = (rng.next() * rng.next() * num_slices as f32) as usize;
-    let source_start = (source_slice * slice_len).min(len.saturating_sub(slice_len));
-
-    // Fade must be shorter than the slice to avoid crossfade_splice consuming
-    // the entire segment (which would prevent the output from growing → infinite loop)
-    let fade_len = ((sample_rate as f32 * 0.003) as usize).min(slice_len / 3);
-    let decay_per_repeat = 0.93f32;
-
-    let mut output = Vec::with_capacity(len);
-    let mut repeat_idx = 0u32;
-    let max_repeats = (len / slice_len + 2) as u32;
-
-    // Fill beat with repeats of the source slice
-    while output.len() < len && repeat_idx < max_repeats {
-        let remaining = len - output.len();
-        let take = remaining.min(slice_len);
-        let end = (source_start + take).min(len);
-        let actual_take = end - source_start;
-        if actual_take == 0 { break; }
-
-        let mut slice = beat[source_start..end].to_vec();
-
-        let gain = decay_per_repeat.powi(repeat_idx as i32);
-        for s in slice.iter_mut() {
-            *s *= gain;
+fn render(ch: &[f32], seg: &Segment, extra: usize, sr: u32) -> Vec<f32> {
+    let n = seg.len + extra;
+    let get = |i: isize| if i >= 0 && (i as usize) < ch.len() { ch[i as usize] } else { 0.0 };
+    let src = seg.src as isize;
+    match seg.op {
+        Op::Keep => (0..n).map(|i| get(src + i as isize)).collect(),
+        Op::Reverse => {
+            // Play the slice backwards; the handle keeps reading backwards past its start.
+            let last = src + seg.len as isize - 1;
+            (0..n).map(|i| get(last - i as isize)).collect()
         }
-
-        apply_fade(&mut slice, fade_len, fade_len);
-        crossfade_splice(&mut output, &slice, fade_len);
-        repeat_idx += 1;
-    }
-
-    output.truncate(len);
-    output
-}
-
-pub fn process_beats(
-    samples: &[f32],
-    sample_rate: u32,
-    reverse_prob: f32,
-    reorder: bool,
-    half_time: bool,
-    stutter: bool,
-    seed: u64,
-) -> Vec<f32> {
-    let onsets = detect_onsets(samples, sample_rate);
-    if onsets.len() < 3 {
-        return samples.to_vec();
-    }
-
-    // Extract beat ranges
-    let mut beat_ranges: Vec<(usize, usize)> = Vec::new();
-    for i in 0..onsets.len() - 1 {
-        let start = onsets[i];
-        let end = onsets[i + 1].min(samples.len());
-        if end > start {
-            beat_ranges.push((start, end));
+        Op::Half => (0..n).map(|i| hermite(ch, seg.src as f64 + i as f64 * 0.5)).collect(),
+        Op::Stutter(repeats) => {
+            let piece = (seg.len / repeats).max(1);
+            let fade = ((sr as f32 * 0.0015) as usize).min(piece / 4).max(1);
+            (0..n)
+                .map(|i| {
+                    let k = i / piece;
+                    let j = i % piece;
+                    let gain = 0.92f32.powi(k as i32);
+                    let edge = if j < fade {
+                        raised_cosine(j as f32 / fade as f32)
+                    } else if piece - j <= fade {
+                        raised_cosine((piece - j) as f32 / fade as f32)
+                    } else {
+                        1.0
+                    };
+                    get(src + j as isize) * gain * if k == 0 && j < fade { 1.0 } else { edge }
+                })
+                .collect()
         }
     }
+}
 
-    if beat_ranges.is_empty() {
-        return samples.to_vec();
+pub fn process(st: &Stereo, sr: u32, cfg: &BeatsConfig, tl: &Timeline) -> Stereo {
+    let n = st.len();
+    if tl.beats.len() < 5 {
+        return st.clone();
+    }
+    let parts = (1.0 / cfg.division.clamp(0.125, 2.0)).round().max(1.0) as usize;
+    // Boundaries sit slightly before the detected beat so attacks stay inside their slice.
+    let pre = (sr as f32 * 0.004) as usize;
+
+    let mut bounds: Vec<(usize, usize)> = Vec::new(); // (sample, beat index)
+    for w in tl.beats.windows(2).enumerate() {
+        let (bi, pair) = w;
+        let (a, b) = (pair[0].saturating_sub(pre), pair[1].saturating_sub(pre));
+        for p in 0..parts {
+            bounds.push((a + (b - a) * p / parts, bi));
+        }
+    }
+    bounds.push((tl.beats[tl.beats.len() - 1].saturating_sub(pre), tl.beats.len() - 1));
+    bounds.dedup_by_key(|b| b.0);
+
+    let mut rng = Rng::new(cfg.seed as u64);
+    let mut segments: Vec<Segment> = Vec::new();
+    let first = bounds[0].0;
+    if first > 0 {
+        segments.push(Segment { dst: 0, len: first, src: 0, op: Op::Keep });
     }
 
-    let mut rng = Rng::new(seed);
-    let num_beats = beat_ranges.len();
+    let slices: Vec<(usize, usize, usize)> =
+        bounds.windows(2).map(|w| (w[0].0, w[1].0 - w[0].0, w[0].1)).collect();
+    let bar_of = |beat: usize| (beat as isize - tl.downbeat as isize).div_euclid(4);
 
-    // Determine playback order
-    let mut order: Vec<usize> = (0..num_beats).collect();
-    if reorder && num_beats > 3 {
-        let max_swaps = (num_beats / 3).min(6);
-        for _ in 0..max_swaps {
-            let a = 1 + (rng.next() * (num_beats - 2) as f32) as usize;
-            let b = 1 + (rng.next() * (num_beats - 2) as f32) as usize;
-            if a != b {
-                order.swap(a.min(num_beats - 1), b.min(num_beats - 1));
+    for (idx, &(dst, len, beat)) in slices.iter().enumerate() {
+        let on_downbeat = (beat as isize - tl.downbeat as isize).rem_euclid(4) == 0 && dst == tl.beats[beat].saturating_sub(pre);
+        // Downbeats anchor the groove, so they are edited half as often.
+        let weight = if on_downbeat { 0.5 } else { 1.0 };
+        let mut src = dst;
+        if rng.next_f32() < cfg.shuffle * weight {
+            // Swap in another slice from the same bar.
+            let bar = bar_of(beat);
+            let candidates: Vec<usize> = slices
+                .iter()
+                .enumerate()
+                .filter(|(j, s)| *j != idx && bar_of(s.2) == bar)
+                .map(|(_, s)| s.0)
+                .collect();
+            if !candidates.is_empty() {
+                src = candidates[rng.below(candidates.len())];
             }
         }
-    }
-
-    // Process each beat
-    let fade_samples = (sample_rate as f32 * 0.015) as usize; // 15ms crossfade
-    let mut output: Vec<f32> = Vec::with_capacity(samples.len());
-
-    // Preserve samples before the first onset (intro/silence/pickup)
-    let first_onset = onsets[0];
-    if first_onset > 0 {
-        output.extend_from_slice(&samples[..first_onset]);
-    }
-
-    for &beat_idx in &order {
-        let (start, end) = beat_ranges[beat_idx];
-        let beat = &samples[start..end];
-        if beat.len() < 16 { continue; }
-
-        let do_reverse = reverse_prob > 0.0 && rng.next() < reverse_prob;
-        let do_stutter = stutter && rng.next() < 0.35;
-
-        let beat_output = if do_stutter {
-            stutter_beat(beat, sample_rate, &mut rng)
-        } else if half_time {
-            // Varispeed half-time: play first half at 0.5x, maintains duration
-            let mut ht = halftime_beat(beat);
-            if do_reverse {
-                ht.reverse();
-                apply_fade(&mut ht, fade_samples, 0);
-            }
-            ht
-        } else if do_reverse {
-            reverse_beat(beat, fade_samples)
+        let roll = rng.next_f32();
+        let op = if roll < cfg.stutter * weight {
+            Op::Stutter([2, 4, 4, 8][rng.below(4)])
+        } else if roll < (cfg.stutter + cfg.reverse) * weight {
+            Op::Reverse
+        } else if roll < (cfg.stutter + cfg.reverse + cfg.half) * weight {
+            Op::Half
         } else {
-            // Normal playback — no processing needed
-            beat.to_vec()
+            Op::Keep
         };
-
-        crossfade_splice(&mut output, &beat_output, fade_samples);
+        segments.push(Segment { dst, len, src, op });
+    }
+    let last = bounds[bounds.len() - 1].0;
+    if last < n {
+        segments.push(Segment { dst: last, len: n - last, src: last, op: Op::Keep });
     }
 
-    // Preserve samples after the last onset's beat range
-    let last_end = beat_ranges[beat_ranges.len() - 1].1;
-    if last_end < samples.len() {
-        crossfade_splice(&mut output, &samples[last_end..], fade_samples);
+    let xf = ((sr as f32 * 0.004) as usize).max(8);
+    let mut out = Stereo::zeros(n + xf);
+    for (si, seg) in segments.iter().enumerate() {
+        let fade_in = si > 0;
+        let fade_out = si + 1 < segments.len();
+        let extra = if fade_out { xf } else { 0 };
+        for (c, ch) in [&st.l, &st.r].into_iter().enumerate() {
+            let rendered = render(ch, seg, extra, sr);
+            let dst = if c == 0 { &mut out.l } else { &mut out.r };
+            for (i, &v) in rendered.iter().enumerate() {
+                let mut g = 1.0;
+                if fade_in && i < xf {
+                    g *= raised_cosine(i as f32 / xf as f32);
+                }
+                if fade_out && i >= seg.len {
+                    g *= 1.0 - raised_cosine((i - seg.len) as f32 / xf as f32);
+                }
+                dst[seg.dst + i] += v * g;
+            }
+        }
     }
-
-    output
+    out.resize(n);
+    out
 }

@@ -1,173 +1,192 @@
-import React, { useRef, useEffect, useCallback } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
 
 interface WaveformProps {
-  original: Float32Array | null;
-  processed: Float32Array | null;
-  sampleRate: number;
-  playbackPosition: number; // 0-1 normalized position
-  isFlashing: boolean;
-  isPlaying: 'original' | 'processed' | null;
-  onSeek: (position: number) => void; // 0-1 normalized
+  buffer: AudioBuffer | null;
+  /** Beat positions in samples of `buffer`. */
+  beats: number[];
+  downbeat: number;
+  /** Polled every frame (fraction 0..1). */
+  position: () => number;
+  onSeek: (fraction: number) => void;
+  /** Dims the drawing while a newer render is computing. */
+  stale: boolean;
+  tint: 'mint' | 'label';
 }
 
-export function Waveform({ original, processed, sampleRate, playbackPosition, isFlashing, isPlaying, onSeek }: WaveformProps) {
-  const canvasRef = useRef<HTMLCanvasElement>(null);
+const BUCKETS = 3000;
 
-  const draw = useCallback(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-
-    const dpr = window.devicePixelRatio || 1;
-    const rect = canvas.getBoundingClientRect();
-    canvas.width = rect.width * dpr;
-    canvas.height = 120 * dpr;
-    canvas.style.height = '120px';
-
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-    ctx.scale(dpr, dpr);
-
-    const w = rect.width;
-    const h = 120;
-    const mid = h / 2;
-
-    // Track background colors based on which is active
-    const origActive = isPlaying === 'original';
-    const procActive = isPlaying === 'processed';
-
-    // Original half background
-    ctx.fillStyle = origActive ? '#0c1020' : '#08080c';
-    ctx.fillRect(0, 0, w, mid);
-
-    // Processed half background
-    if (isFlashing) {
-      ctx.fillStyle = '#0d1a1a';
-    } else {
-      ctx.fillStyle = procActive ? '#0a1414' : '#08080c';
-    }
-    ctx.fillRect(0, mid, w, mid);
-
-    // Draw separator
-    ctx.strokeStyle = '#1f2937';
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.moveTo(0, mid);
-    ctx.lineTo(w, mid);
-    ctx.stroke();
-
-    // Draw waveform helper
-    const drawWave = (data: Float32Array, yOffset: number, halfH: number, color: string, dimmed: boolean) => {
-      const step = Math.max(1, Math.floor(data.length / w));
-      ctx.globalAlpha = dimmed ? 0.35 : 1.0;
-      ctx.strokeStyle = color;
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      for (let x = 0; x < w; x++) {
-        const idx = Math.floor((x / w) * data.length);
-        let min = 0, max = 0;
-        for (let j = 0; j < step; j++) {
-          const s = data[idx + j] || 0;
-          if (s < min) min = s;
-          if (s > max) max = s;
-        }
-        const y1 = yOffset + (1 - max) * halfH * 0.5;
-        const y2 = yOffset + (1 - min) * halfH * 0.5;
-        ctx.moveTo(x, y1);
-        ctx.lineTo(x, y2);
+/** Per-bucket min/max for each channel, computed once per buffer. */
+function peaks(buffer: AudioBuffer): Float32Array[] {
+  const out: Float32Array[] = [];
+  for (let c = 0; c < Math.min(2, buffer.numberOfChannels); c++) {
+    const data = buffer.getChannelData(c);
+    const step = data.length / BUCKETS;
+    const p = new Float32Array(BUCKETS * 2);
+    for (let b = 0; b < BUCKETS; b++) {
+      let lo = 0;
+      let hi = 0;
+      const end = Math.min(data.length, Math.floor((b + 1) * step));
+      for (let i = Math.floor(b * step); i < end; i++) {
+        const v = data[i];
+        if (v < lo) lo = v;
+        else if (v > hi) hi = v;
       }
-      ctx.stroke();
-      ctx.globalAlpha = 1.0;
+      p[2 * b] = lo;
+      p[2 * b + 1] = hi;
+    }
+    out.push(p);
+  }
+  if (out.length === 1) out.push(out[0]);
+  return out;
+}
+
+const COLORS = { mint: '#61DFBC', label: '#98A2AA' };
+
+export function Waveform({ buffer, beats, downbeat, position, onSeek, stale, tint }: WaveformProps) {
+  const base = useRef<HTMLCanvasElement>(null);
+  const head = useRef<HTMLCanvasElement>(null);
+  const wrap = useRef<HTMLDivElement>(null);
+  const data = useMemo(() => (buffer ? peaks(buffer) : null), [buffer]);
+
+  // Static layer: lanes, beat grid, bar numbers, waveform.
+  useEffect(() => {
+    const draw = () => {
+      const c = base.current;
+      const w = wrap.current;
+      if (!c || !w) return;
+      const dpr = window.devicePixelRatio || 1;
+      const W = w.clientWidth;
+      const H = w.clientHeight;
+      c.width = W * dpr;
+      c.height = H * dpr;
+      c.style.width = `${W}px`;
+      c.style.height = `${H}px`;
+      const g = c.getContext('2d')!;
+      g.setTransform(dpr, 0, 0, dpr, 0, 0);
+      g.clearRect(0, 0, W, H);
+      const ruler = 18;
+      const laneH = (H - ruler) / 2;
+
+      g.fillStyle = '#30363B';
+      g.fillRect(0, ruler + laneH, W, 1);
+      for (const lane of [0, 1]) {
+        g.fillStyle = '#1F2327';
+        g.fillRect(0, ruler + lane * laneH + laneH / 2, W, 1);
+      }
+      if (!buffer || !data) return;
+
+      // Beat grid: bars labelled, beats faint.
+      const len = buffer.length;
+      g.font = '500 10px "IBM Plex Mono", monospace';
+      g.textBaseline = 'middle';
+      let lastLabel = -Infinity;
+      beats.forEach((s, i) => {
+        const x = Math.round((s / len) * W) + 0.5;
+        const isBar = i >= downbeat && (i - downbeat) % 4 === 0;
+        if (isBar) {
+          const bar = (i - downbeat) / 4 + 1;
+          g.fillStyle = '#30363B';
+          g.fillRect(x, ruler, 1, H - ruler);
+          if (x - lastLabel > 28) {
+            g.fillStyle = '#69737B';
+            g.fillText(String(bar), x + 3, ruler / 2);
+            lastLabel = x;
+          }
+          g.fillStyle = '#454D54';
+          g.fillRect(x, ruler - 5, 1, 5);
+        } else if (W / Math.max(1, beats.length) > 3) {
+          g.fillStyle = '#1C2024';
+          g.fillRect(x, ruler, 1, H - ruler);
+        }
+      });
+
+      // Waveform, one lane per channel.
+      const color = COLORS[tint];
+      for (let ch = 0; ch < 2; ch++) {
+        const p = data[ch];
+        const mid = ruler + ch * laneH + laneH / 2;
+        const amp = laneH / 2 - 3;
+        g.fillStyle = color;
+        g.globalAlpha = 0.9;
+        for (let x = 0; x < W; x++) {
+          const b0 = Math.floor((x / W) * BUCKETS);
+          const b1 = Math.max(b0 + 1, Math.floor(((x + 1) / W) * BUCKETS));
+          let lo = 0;
+          let hi = 0;
+          for (let b = b0; b < b1 && b < BUCKETS; b++) {
+            lo = Math.min(lo, p[2 * b]);
+            hi = Math.max(hi, p[2 * b + 1]);
+          }
+          const y0 = mid - Math.min(1, hi) * amp;
+          const y1 = mid - Math.max(-1, lo) * amp;
+          g.fillRect(x, y0, 1, Math.max(1, y1 - y0));
+        }
+        g.globalAlpha = 1;
+      }
+      g.fillStyle = '#69737B';
+      g.font = '500 9px "IBM Plex Mono", monospace';
+      g.fillText('L', 6, ruler + 10);
+      g.fillText('R', 6, ruler + laneH + 10);
     };
-
-    // When playing, dim the inactive track; when stopped, both full brightness
-    if (original) {
-      const dimOrig = isPlaying !== null && !origActive;
-      drawWave(original, 0, mid, origActive ? '#60a5fa' : '#3b82f6', dimOrig);
-    }
-    if (processed) {
-      const dimProc = isPlaying !== null && !procActive;
-      const color = isFlashing ? '#5eeacc' : (procActive ? '#5eeacc' : '#2dd4bf');
-      drawWave(processed, mid, mid, color, dimProc);
-    }
-
-    // Active track border indicator
-    if (isPlaying !== null) {
-      ctx.strokeStyle = origActive ? '#3b82f6' : '#2dd4bf';
-      ctx.lineWidth = 2;
-      const yStart = origActive ? 0 : mid;
-      ctx.strokeRect(0, yStart, w, mid);
-    }
-
-    // Playback position line - always visible when audio is loaded
-    if ((original || processed) && playbackPosition >= 0 && playbackPosition <= 1) {
-      const x = Math.max(0.5, Math.min(playbackPosition * w, w - 0.5));
-      ctx.strokeStyle = '#f59e0b';
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      ctx.moveTo(x, 0);
-      ctx.lineTo(x, h);
-      ctx.stroke();
-
-      // Triangle at top
-      ctx.fillStyle = '#f59e0b';
-      ctx.beginPath();
-      ctx.moveTo(x - 5, 0);
-      ctx.lineTo(x + 5, 0);
-      ctx.lineTo(x, 7);
-      ctx.closePath();
-      ctx.fill();
-
-      // Triangle at bottom
-      ctx.beginPath();
-      ctx.moveTo(x - 5, h);
-      ctx.lineTo(x + 5, h);
-      ctx.lineTo(x, h - 7);
-      ctx.closePath();
-      ctx.fill();
-    }
-
-    // Labels
-    ctx.font = '10px monospace';
-    ctx.fillStyle = origActive ? '#93bbfc' : '#6b7280';
-    ctx.fillText('ORIGINAL', 4, 12);
-    ctx.fillStyle = procActive ? '#5eeacc' : '#6b7280';
-    ctx.fillText('PROCESSED', 4, mid + 12);
-
-    if (original) {
-      ctx.fillStyle = '#6b7280';
-      const dur = (original.length / sampleRate).toFixed(1);
-      ctx.fillText(dur + 's', w - 30, 12);
-    }
-  }, [original, processed, sampleRate, playbackPosition, isFlashing, isPlaying]);
-
-  useEffect(() => {
     draw();
-  }, [draw]);
+    const ro = new ResizeObserver(draw);
+    if (wrap.current) ro.observe(wrap.current);
+    return () => ro.disconnect();
+  }, [buffer, data, beats, downbeat, tint]);
 
-  // Also redraw on resize
+  // Playhead layer, redrawn every frame.
   useEffect(() => {
-    const handleResize = () => draw();
-    window.addEventListener('resize', handleResize);
-    return () => window.removeEventListener('resize', handleResize);
-  }, [draw]);
+    let raf = 0;
+    const tick = () => {
+      const c = head.current;
+      const w = wrap.current;
+      if (c && w) {
+        const dpr = window.devicePixelRatio || 1;
+        const W = w.clientWidth;
+        const H = w.clientHeight;
+        if (c.width !== W * dpr || c.height !== H * dpr) {
+          c.width = W * dpr;
+          c.height = H * dpr;
+          c.style.width = `${W}px`;
+          c.style.height = `${H}px`;
+        }
+        const g = c.getContext('2d')!;
+        g.setTransform(dpr, 0, 0, dpr, 0, 0);
+        g.clearRect(0, 0, W, H);
+        if (buffer) {
+          const x = Math.round(position() * W) + 0.5;
+          g.fillStyle = '#10121488';
+          g.fillRect(0, 18, x, H - 18);
+          g.fillStyle = '#FFB454';
+          g.fillRect(x - 0.5, 0, 1.5, H);
+          g.beginPath();
+          g.moveTo(x - 4, 0);
+          g.lineTo(x + 4, 0);
+          g.lineTo(x, 6);
+          g.fill();
+        }
+      }
+      raf = requestAnimationFrame(tick);
+    };
+    raf = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(raf);
+  }, [buffer, position]);
 
-  const handleClick = useCallback((e: React.MouseEvent<HTMLCanvasElement>) => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const rect = canvas.getBoundingClientRect();
-    const x = e.clientX - rect.left;
-    const position = x / rect.width;
-    onSeek(Math.max(0, Math.min(1, position)));
-  }, [onSeek]);
+  const seek = (e: React.PointerEvent) => {
+    if (!buffer || !wrap.current) return;
+    const r = wrap.current.getBoundingClientRect();
+    onSeek((e.clientX - r.left) / r.width);
+  };
 
   return (
-    <canvas
-      ref={canvasRef}
-      className={`w-full rounded-lg border cursor-pointer transition-colors duration-300 ${
-        isFlashing ? 'border-teal-500/60' : 'border-gray-800'
-      }`}
-      style={{ height: '120px' }}
-      onClick={handleClick}
-    />
+    <div
+      ref={wrap}
+      className={`relative h-full w-full cursor-pointer select-none transition-opacity duration-300 ${stale ? 'opacity-60' : ''}`}
+      onPointerDown={seek}
+      onPointerMove={(e) => e.buttons === 1 && seek(e)}
+    >
+      <canvas ref={base} className="absolute inset-0" />
+      <canvas ref={head} className="pointer-events-none absolute inset-0" />
+    </div>
   );
 }

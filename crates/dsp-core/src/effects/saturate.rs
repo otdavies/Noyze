@@ -1,96 +1,78 @@
-/// Tape saturation — musical soft-clipping with warmth control.
-///
-/// Uses 2x oversampling to reduce aliasing from the nonlinear waveshaper.
-/// Drive controls how hard the signal is pushed into the saturator.
-/// Warmth applies a gentle high-shelf cut for analog character.
+//! Saturation with three characters, 4x oversampled (two zero-phase halfband stages).
+//!
+//! The wet signal is energy-matched to the dry, so drive changes character,
+//! not loudness, and the mix control blends two equally loud signals.
 
-use biquad::{Biquad, Coefficients, DirectForm2Transposed, ToHertz, Type, Q_BUTTERWORTH_F32};
+use crate::audio::{db_to_gain, energy_match_gain, Stereo};
+use crate::config::{SaturateConfig, SaturationCharacter};
+use crate::dsp::biquad::{Biquad, BUTTERWORTH_Q};
+use crate::dsp::oversample::{down2, up2, Halfband};
 
-pub fn process_saturate(samples: &[f32], sample_rate: u32, drive_db: f32, warmth: f32) -> Vec<f32> {
-    let sr = sample_rate as usize;
-    let oversampled_sr = (sr * 2) as f32;
+/// tanh via a 7th-order Lambert continued fraction (error < 2e-7 for |x| < 4.97, exact clamp beyond).
+#[inline]
+fn fast_tanh(x: f32) -> f32 {
+    if x.abs() >= 4.97 {
+        return x.signum();
+    }
+    let x2 = x * x;
+    let num = x * (135_135.0 + x2 * (17_325.0 + x2 * (378.0 + x2)));
+    let den = 135_135.0 + x2 * (62_370.0 + x2 * (3_150.0 + x2 * 28.0));
+    (num / den).clamp(-1.0, 1.0)
+}
 
-    // 2x upsample
-    let upsampled = linear_upsample_2x(samples);
+#[inline]
+fn shape(x: f32, character: SaturationCharacter) -> f32 {
+    match character {
+        SaturationCharacter::Tape => fast_tanh(x),
+        SaturationCharacter::Tube => {
+            // Asymmetric curve: even harmonics. Bias offset removed so silence stays silent.
+            const B: f32 = 0.35;
+            const TANH_B: f32 = 0.336_376_4;
+            fast_tanh(x + B) - TANH_B
+        }
+        SaturationCharacter::Clip => {
+            let x4 = x * x * x * x;
+            x / (1.0 + x4).sqrt().sqrt()
+        }
+    }
+}
 
-    // Gentle drive curve: 0dB → 1x, 6dB → ~1.4x, 12dB → ~2x, 24dB → ~4x
-    // Using sqrt scaling so high drive values don't obliterate the signal
-    let drive_linear = 10.0f32.powf(drive_db / 40.0); // /40 instead of /20 = sqrt of normal
-
-    // Wet/dry mix scales with drive: low drive = mostly dry, high drive = mostly wet
-    let mix = ((drive_db - 1.0) / 23.0).clamp(0.0, 1.0) * 0.8 + 0.2;
-
-    // Anti-alias lowpass at Nyquist before downsampling
-    let aa_coeffs = Coefficients::<f32>::from_params(
-        Type::LowPass,
-        oversampled_sr.hz(),
-        (sr as f32 * 0.95).hz(), // just below original Nyquist
-        Q_BUTTERWORTH_F32,
-    );
-    let mut aa_filter = aa_coeffs.ok().map(|c| DirectForm2Transposed::<f32>::new(c));
-
-    // Warmth: gentle high-shelf cut. At warmth=1.0, -6dB above 4kHz.
-    // Much gentler than a lowpass — preserves presence and air.
-    let warmth_coeffs = if warmth > 0.01 {
-        let shelf_db = -(warmth * 6.0);
-        Coefficients::<f32>::from_params(
-            Type::HighShelf(shelf_db),
-            oversampled_sr.hz(),
-            4000.0f32.hz(),
-            0.707,
-        ).ok()
+fn saturate_channel(x: &[f32], drive: f32, character: SaturationCharacter, sr: u32, tone: f32) -> Vec<f32> {
+    let mut up = up2(&up2(x, Halfband::Steep), Halfband::Wide);
+    for v in up.iter_mut() {
+        *v = shape(*v * drive, character);
+    }
+    let mut y = down2(&down2(&up, Halfband::Wide), Halfband::Steep);
+    let mut dc = Biquad::highpass(sr, 8.0, BUTTERWORTH_Q);
+    let mut tilt = if tone.abs() > 0.01 {
+        Some(Biquad::high_shelf(sr, 3500.0, BUTTERWORTH_Q, (tone * 6.0) as f64))
     } else {
         None
     };
-    let mut warmth_filter = warmth_coeffs.map(|c| DirectForm2Transposed::<f32>::new(c));
-
-    // Process
-    let processed: Vec<f32> = upsampled
-        .iter()
-        .map(|&s| {
-            let dry = s;
-            let driven = s * drive_linear;
-
-            // Simple tanh soft-clip — clean, musical, no weird harmonics
-            let wet = driven.tanh() / drive_linear.min(2.0).max(1.0);
-            // The division by min(drive,2) compensates for tanh's gain reduction
-            // at high drive, keeping perceived loudness closer to the original
-
-            // Blend wet/dry
-            let mut out = dry * (1.0 - mix) + wet * mix;
-
-            // Apply warmth filter
-            if let Some(ref mut f) = warmth_filter {
-                out = f.run(out);
-            }
-
-            // Anti-alias filter before downsampling
-            if let Some(ref mut f) = aa_filter {
-                out = f.run(out);
-            }
-
-            out
-        })
-        .collect();
-
-    // Downsample
-    linear_downsample_2x(&processed)
-}
-
-/// Zero-latency linear interpolation upsample
-fn linear_upsample_2x(samples: &[f32]) -> Vec<f32> {
-    let mut out = Vec::with_capacity(samples.len() * 2);
-    for i in 0..samples.len() {
-        out.push(samples[i]);
-        let next = if i + 1 < samples.len() { samples[i + 1] } else { samples[i] };
-        out.push((samples[i] + next) * 0.5);
+    for v in y.iter_mut() {
+        let mut s = dc.tick(*v);
+        if let Some(t) = tilt.as_mut() {
+            s = t.tick(s);
+        }
+        *v = s;
     }
-    out
+    y
 }
 
-/// Simple decimation downsample
-fn linear_downsample_2x(samples: &[f32]) -> Vec<f32> {
-    samples.chunks(2).map(|c| {
-        if c.len() == 2 { (c[0] + c[1]) * 0.5 } else { c[0] }
-    }).collect()
+pub fn process(st: &mut Stereo, sr: u32, cfg: &SaturateConfig) {
+    let mix = cfg.mix.clamp(0.0, 1.0);
+    if mix < 1e-3 {
+        return;
+    }
+    let drive = db_to_gain(cfg.drive.clamp(0.0, 36.0));
+    let tone = cfg.tone.clamp(-1.0, 1.0);
+    let mut wet = Stereo {
+        l: saturate_channel(&st.l, drive, cfg.character, sr, tone),
+        r: saturate_channel(&st.r, drive, cfg.character, sr, tone),
+    };
+    wet.scale(energy_match_gain(st.mean_square(), wet.mean_square()));
+    for i in 0..st.len() {
+        st.l[i] += (wet.l[i] - st.l[i]) * mix;
+        st.r[i] += (wet.r[i] - st.r[i]) * mix;
+    }
 }

@@ -2,58 +2,38 @@
 /* eslint-disable */
 
 /**
- * Get default chain config as JSON
+ * Measures tempo, beat grid, downbeat and loudness of a source.
+ * `right` may be empty for mono. `bpm_hint` > 0 forces the tempo (user correction).
  */
-export function default_config(): string;
+export function analyze(left: Float32Array, right: Float32Array, sample_rate: number, bpm_hint: number): string;
 
 /**
- * Interleave mono to stereo and normalize. Used when no stereo effects needed.
+ * JSON measurements (loudness, true peak, gain reduction, output beat grid) of the last render.
  */
-export function finalize_mono(out: Float32Array): Float32Array;
+export function last_report(): string;
 
 /**
- * Apply stereo effects (e.g., stereo widen) to two pre-processed channels.
- * Returns interleaved stereo output [L,R,L,R,...], normalized to 0.98 peak.
+ * Renders the chain. Returns interleaved stereo `[L, R, L, R, ...]`.
+ * `progress` is called as `progress(stageName, fraction)`; the render's
+ * measurements are available from `last_report()` afterwards.
+ * `inputs_id` names the source/reference pair: renders with the same id reuse
+ * cached upstream segments whose settings did not change ("" disables caching).
  */
-export function finalize_stereo(out_l: Float32Array, out_r: Float32Array, sample_rate: number, config_json: string): Float32Array;
-
-/**
- * Legacy all-in-one API (kept for backwards compatibility).
- */
-export function process_chain(input_l: Float32Array, input_r: Float32Array, ref_l: Float32Array, sample_rate: number, config_json: string): Float32Array;
-
-/**
- * Phase 2: FX effects (reshape, reverb, saturate, etc.) on a chunk.
- * Caller should provide overlap at boundaries for STFT effects.
- */
-export function process_fx_chunk(samples: Float32Array, sample_rate: number, config_json: string): Float32Array;
-
-/**
- * Process a single mono channel through all enabled effects.
- * Returns processed samples (NOT normalized — caller handles final normalization).
- */
-export function process_mono(samples: Float32Array, ref_l: Float32Array, sample_rate: number, config_json: string): Float32Array;
-
-/**
- * Phase 1: Structural effects (beats, warp, ref_warp, seamless_loop).
- * Must process the full buffer. Fast — O(n), no FFT.
- */
-export function process_structural(samples: Float32Array, ref_l: Float32Array, sample_rate: number, config_json: string): Float32Array;
+export function process(left: Float32Array, right: Float32Array, ref_left: Float32Array, ref_right: Float32Array, sample_rate: number, config_json: string, analysis_json: string, inputs_id: string, progress: Function): Float32Array;
 
 export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembly.Module;
 
 export interface InitOutput {
     readonly memory: WebAssembly.Memory;
-    readonly process_mono: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number];
-    readonly finalize_stereo: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number];
-    readonly finalize_mono: (a: number, b: number) => [number, number];
-    readonly process_structural: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number];
-    readonly process_fx_chunk: (a: number, b: number, c: number, d: number, e: number) => [number, number];
-    readonly process_chain: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number];
-    readonly default_config: () => [number, number];
+    readonly analyze: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
+    readonly process: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number, o: number, p: any) => [number, number, number, number];
+    readonly last_report: () => [number, number];
+    readonly __wbindgen_exn_store: (a: number) => void;
+    readonly __externref_table_alloc: () => number;
     readonly __wbindgen_externrefs: WebAssembly.Table;
-    readonly __wbindgen_free: (a: number, b: number, c: number) => void;
     readonly __wbindgen_malloc: (a: number, b: number) => number;
+    readonly __externref_table_dealloc: (a: number) => void;
+    readonly __wbindgen_free: (a: number, b: number, c: number) => void;
     readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
     readonly __wbindgen_start: () => void;
 }

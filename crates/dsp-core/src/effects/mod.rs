@@ -1,15 +1,17 @@
+//! One file per effect. Processing order is owned by `pipeline.rs`.
+
+pub mod air;
 pub mod beats;
-pub mod reshape;
+pub mod delay;
+pub mod eq;
+pub mod glue;
+pub mod looper;
+pub mod master;
+pub mod match_eq;
+pub mod punch;
 pub mod reverb;
-pub mod warp;
-pub mod ref_warp;
 pub mod saturate;
-pub mod excite;
-pub mod transient;
-pub mod auto_eq;
-pub mod fp_disrupt;
-pub mod loop_maker;
-pub mod stereo_widen;
-pub mod sub_bass;
-pub mod tape_flutter;
-pub mod deepen;
+pub mod sub;
+pub mod tape;
+pub mod timepitch;
+pub mod width;

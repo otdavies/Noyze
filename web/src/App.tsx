@@ -1,516 +1,568 @@
-import React, { useState, useRef, useCallback, useEffect } from 'react';
-import type { ChainConfig } from './dsp/types';
-import { defaultConfig } from './dsp/types';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Player, type Track } from './audio/player';
+import { WAV_FORMATS, type WavFormat, download, encodeWav } from './audio/wav';
+import { DspClient } from './dsp/client';
+import {
+  type ChainConfig,
+  type EffectId,
+  type EffectParams,
+  type ParamDef,
+  type ParamValue,
+  defaultParams,
+  getEffect,
+  initConfig,
+  normalizeConfig,
+} from './dsp/effectRegistry';
+import { deleteUserPreset, loadUserPresets, saveUserPreset } from './dsp/presets';
+import type { Analysis, Report } from './dsp/types';
+import { type Vibe, blendVibes, rollVibe } from './dsp/vibes';
+import { useHistory } from './hooks/useHistory';
+import { Icon, Menu, MenuItem } from './components/Controls';
+import { EffectEditor } from './components/EffectEditor';
+import { PresetMenu, VibeMenu } from './components/Library';
+import { Meters } from './components/Meters';
+import { Rack } from './components/Rack';
+import { TempoEditor } from './components/TempoEditor';
+import { Transport } from './components/Transport';
 import { Waveform } from './components/Waveform';
-import { Transport, exportWav } from './components/Transport';
-import { Randomizer } from './components/Randomizer';
-import { EffectControls } from './components/EffectControls';
-import { PresetBar } from './components/PresetBar';
-import { MODIFYING_IDS, MASTERING_IDS } from './dsp/effectRegistry';
 
-const MODIFYING_KEYS = MODIFYING_IDS as (keyof ChainConfig)[];
-const MASTERING_KEYS = MASTERING_IDS as (keyof ChainConfig)[];
+interface Loaded {
+  name: string;
+  buffer: AudioBuffer;
+}
+
+interface Render {
+  buffer: AudioBuffer;
+  interleaved: Float32Array;
+  sampleRate: number;
+  report: Report;
+  ms: number;
+}
+
+/** Config changes settle this long before a render is requested (the client also coalesces). */
+const RENDER_DEBOUNCE_MS = 150;
+
+const dbToGain = (db: number) => Math.pow(10, db / 20);
+const audible = (lufs: number | undefined | null): lufs is number => typeof lufs === 'number' && lufs > -70;
+
+const isMasterTargetLocked = (p: ParamDef, params: EffectParams) => p.key === 'target' && params.matchSource === true;
 
 export default function App() {
-  const [audioBuffer, setAudioBuffer] = useState<AudioBuffer | null>(null);
-  const [processedAudio, setProcessedAudio] = useState<Float32Array | null>(null);
-  const [processedChannels, setProcessedChannels] = useState(2);
-  const [processedSampleRate, setProcessedSampleRate] = useState(44100);
-  const [referenceBuffer, setReferenceBuffer] = useState<AudioBuffer | null>(null);
-  const [chainConfig, setChainConfig] = useState<ChainConfig>(defaultConfig());
-  const [isProcessing, setIsProcessing] = useState(false);
-  const [vibeLabel, setVibeLabel] = useState<string | null>(null);
-  const [isLooping, setIsLooping] = useState(false);
-  const [isPlaying, setIsPlaying] = useState<'original' | 'processed' | null>(null);
-  const [activeTrack, setActiveTrack] = useState<'original' | 'processed'>('processed');
-  const [fileName, setFileName] = useState<string | null>(null);
-  const [refFileName, setRefFileName] = useState<string | null>(null);
-  const [progress, setProgress] = useState(0);
-  const [playbackPosition, setPlaybackPosition] = useState(0);
-  const [isFlashing, setIsFlashing] = useState(false);
-  const [seekPosition, setSeekPosition] = useState(0);
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const [shouldAutoPlay, setShouldAutoPlay] = useState(false);
+  const player = useMemo(() => new Player(), []);
+  const client = useRef<DspClient | null>(null);
 
-  const audioCtxRef = useRef<AudioContext | null>(null);
-  const workerRef = useRef<Worker | null>(null);
-  const sourceRef = useRef<AudioBufferSourceNode | null>(null);
-  const fileInputRef = useRef<HTMLInputElement>(null);
-  const refInputRef = useRef<HTMLInputElement>(null);
-  const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const animFrameRef = useRef<number | null>(null);
-  const playStartTimeRef = useRef(0);
-  const playOffsetRef = useRef(0);
-  const playDurationRef = useRef(0);
-  const jobGenRef = useRef(0);
-  const isProcessingRef = useRef(false);
-  const processTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [source, setSource] = useState<Loaded | null>(null);
+  const [reference, setReference] = useState<Loaded | null>(null);
+  const [analysis, setAnalysis] = useState<Analysis | null>(null);
+  const [analyzing, setAnalyzing] = useState(false);
+  const history = useHistory<ChainConfig>(initConfig());
+  const config = history.value;
+  const [presetName, setPresetName] = useState<string | null>('Init');
+  const [selected, setSelected] = useState<EffectId>('tempo');
+  const [render, setRender] = useState<Render | null>(null);
+  const [rendering, setRendering] = useState<{ stage: string; value: number } | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [playing, setPlaying] = useState(false);
+  const [track, setTrack] = useState<Track>('processed');
+  const [looping, setLooping] = useState(false);
+  const [mono, setMono] = useState(false);
+  const [levelMatch, setLevelMatch] = useState(true);
+  const [userPresets, setUserPresets] = useState(loadUserPresets);
+  const [tapSignal, setTapSignal] = useState(0);
+  const [dragOver, setDragOver] = useState(false);
+  /** Last params of each effect, so switching one off and on restores it. */
+  const stash = useRef<Partial<Record<EffectId, EffectParams>>>({});
+  const fileInput = useRef<HTMLInputElement>(null);
+  const refInput = useRef<HTMLInputElement>(null);
 
-  const createWorker = useCallback(() => {
-    const worker = new Worker(
-      new URL('./dsp/worker.ts', import.meta.url),
-      { type: 'module' }
-    );
-    worker.onmessage = (e: MessageEvent) => {
-      const msg = e.data;
-      if (msg.type === 'ready') return;
-      if (msg._gen !== undefined && msg._gen !== jobGenRef.current) return;
-      if (msg.type === 'progress') {
-        setProgress(msg.value);
-      } else if (msg.type === 'result') {
-        if (processTimeoutRef.current) { clearTimeout(processTimeoutRef.current); processTimeoutRef.current = null; }
-        isProcessingRef.current = false;
-        setProcessedAudio(msg.output);
-        setProcessedChannels(msg.channels);
-        setProcessedSampleRate(msg.sampleRate);
-        setIsProcessing(false);
-        setProgress(0);
-        setShouldAutoPlay(true);
-
-        setIsFlashing(true);
-        setTimeout(() => setIsFlashing(false), 400);
-      } else if (msg.type === 'error') {
-        if (processTimeoutRef.current) { clearTimeout(processTimeoutRef.current); processTimeoutRef.current = null; }
-        isProcessingRef.current = false;
-        setIsProcessing(false);
-        setErrorMessage(msg.message);
-        console.error('Worker error:', msg.message);
-      }
-    };
-    return worker;
-  }, []);
-
+  // ---- worker ----
   useEffect(() => {
-    workerRef.current = createWorker();
-    return () => workerRef.current?.terminate();
-  }, [createWorker]);
-
-  const getAudioCtx = useCallback(() => {
-    if (!audioCtxRef.current) audioCtxRef.current = new AudioContext();
-    return audioCtxRef.current;
-  }, []);
-
-  const decodeFile = useCallback(async (file: File): Promise<AudioBuffer> => {
-    const ctx = getAudioCtx();
-    const arrayBuffer = await file.arrayBuffer();
-    return ctx.decodeAudioData(arrayBuffer);
-  }, [getAudioCtx]);
-
-  const processAudio = useCallback((config: ChainConfig, buffer: AudioBuffer | null, ref: AudioBuffer | null) => {
-    if (!buffer) return;
-
-    const gen = ++jobGenRef.current;
-
-    if (isProcessingRef.current && workerRef.current) {
-      workerRef.current.terminate();
-      workerRef.current = createWorker();
-    }
-
-    if (!workerRef.current) {
-      workerRef.current = createWorker();
-    }
-
-    isProcessingRef.current = true;
-    setIsProcessing(true);
-    setProgress(0);
-    setErrorMessage(null);
-
-    if (processTimeoutRef.current) clearTimeout(processTimeoutRef.current);
-    processTimeoutRef.current = setTimeout(() => {
-      if (isProcessingRef.current && workerRef.current) {
-        workerRef.current.terminate();
-        workerRef.current = createWorker();
-        isProcessingRef.current = false;
-        setIsProcessing(false);
-        setErrorMessage('Processing timed out — try a shorter audio file or fewer effects');
-      }
-    }, 60000);
-
-    const inputL = buffer.getChannelData(0);
-    const inputR = buffer.numberOfChannels > 1 ? buffer.getChannelData(1) : null;
-    const refL = ref ? ref.getChannelData(0) : null;
-
-    workerRef.current.postMessage({
-      type: 'process',
-      inputL,
-      inputR,
-      refL,
-      config,
-      sampleRate: buffer.sampleRate,
-      _gen: gen,
+    const c = new DspClient({
+      onProgress: (stage, value) => setRendering({ stage, value }),
+      onResult: (r) => {
+        const buffer = player.makeBuffer(r.output, r.sampleRate);
+        player.setProcessed(buffer);
+        setRender({ buffer, interleaved: r.output, sampleRate: r.sampleRate, report: r.report, ms: r.ms });
+        setRendering(null);
+      },
+      onError: (message) => {
+        setError(message);
+        setRendering(null);
+      },
     });
-  }, [createWorker]);
+    client.current = c;
+    player.onEnded = () => setPlaying(false);
+    return () => c.dispose();
+  }, [player]);
 
-  // Debounced reprocess on config change
+  useEffect(() => () => player.dispose(), [player]);
+
+  // ---- render on any change (debounced; stale results are dropped by the client) ----
   useEffect(() => {
-    if (!audioBuffer) return;
-    if (debounceRef.current) clearTimeout(debounceRef.current);
-    debounceRef.current = setTimeout(() => {
-      processAudio(chainConfig, audioBuffer, referenceBuffer);
-    }, 300);
-    return () => { if (debounceRef.current) clearTimeout(debounceRef.current); };
-  }, [chainConfig, audioBuffer, referenceBuffer, processAudio]);
+    if (!source || !analysis) return;
+    const t = setTimeout(() => {
+      setRendering((r) => r ?? { stage: 'start', value: 0 });
+      client.current?.render(config, analysis);
+    }, RENDER_DEBOUNCE_MS);
+    return () => clearTimeout(t);
+  }, [config, analysis, source, reference]);
 
-  const handleFileLoad = useCallback(async (file: File) => {
+  // ---- loudness-matched monitoring ----
+  const matchOffsetDb = levelMatch && audible(analysis?.lufs) && audible(render?.report.lufs) ? render!.report.lufs - analysis!.lufs : null;
+  useEffect(() => {
+    if (matchOffsetDb === null) {
+      player.setTrims(1, 1);
+      return;
+    }
+    // Turn the louder version down to the quieter one.
+    player.setTrims(dbToGain(Math.min(0, -matchOffsetDb)), dbToGain(Math.min(0, matchOffsetDb)));
+  }, [player, matchOffsetDb]);
+
+  // ---- loading ----
+  const decode = useCallback(async (file: File) => player.ctx.decodeAudioData(await file.arrayBuffer()), [player]);
+
+  const loadSource = useCallback(
+    async (file: File) => {
+      setError(null);
+      try {
+        const buffer = await decode(file);
+        player.setOriginal(buffer);
+        setPlaying(false);
+        setSource({ name: file.name, buffer });
+        setRender(null);
+        setRendering(null);
+        setAnalysis(null);
+        setAnalyzing(true);
+        client.current!.setSource(buffer, reference?.buffer ?? null);
+        setAnalysis(await client.current!.analyze(0));
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        if (msg !== 'Source replaced') setError(`Could not open ${file.name}: ${msg}`);
+      } finally {
+        setAnalyzing(false);
+      }
+    },
+    [decode, player, reference],
+  );
+
+  const loadReference = useCallback(
+    async (file: File | null) => {
+      setError(null);
+      try {
+        const loaded = file ? { name: file.name, buffer: await decode(file) } : null;
+        client.current!.setReference(loaded?.buffer ?? null);
+        setReference(loaded);
+      } catch (e) {
+        setError(`Could not open reference: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    },
+    [decode],
+  );
+
+  const fixBpm = useCallback(async (bpm: number) => {
+    if (!client.current) return;
+    setAnalyzing(true);
     try {
-      const buffer = await decodeFile(file);
-      setAudioBuffer(buffer);
-      setFileName(file.name);
-      setProcessedAudio(null);
-      setSeekPosition(0);
-      setPlaybackPosition(0);
-      setActiveTrack('processed');
-    } catch { console.error('Failed to decode audio file'); }
-  }, [decodeFile]);
+      setAnalysis(await client.current.analyze(bpm));
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setAnalyzing(false);
+    }
+  }, []);
 
-  const handleRefLoad = useCallback(async (file: File) => {
-    try {
-      const buffer = await decodeFile(file);
-      setReferenceBuffer(buffer);
-      setRefFileName(file.name);
-    } catch { console.error('Failed to decode reference file'); }
-  }, [decodeFile]);
+  // ---- config edits (all through history) ----
+  const shown = useCallback(
+    (id: EffectId): EffectParams => {
+      const live = config[id];
+      if (live) return live;
+      return (stash.current[id] ??= defaultParams(id));
+    },
+    [config],
+  );
 
-  const handleDragOver = useCallback((e: React.DragEvent) => { e.preventDefault(); }, []);
-  const handleDrop = useCallback((e: React.DragEvent) => {
-    e.preventDefault();
-    const file = e.dataTransfer.files[0];
-    if (file) handleFileLoad(file);
-  }, [handleFileLoad]);
+  const setEffect = useCallback(
+    (id: EffectId, params: EffectParams | null, mergeKey?: string) => {
+      if (params) stash.current[id] = params;
+      history.set((c) => ({ ...c, [id]: params }), mergeKey);
+      setPresetName(null);
+    },
+    [history],
+  );
 
-  // Animation loop for playback position
-  const updatePlaybackPosition = useCallback(() => {
-    const ctx = audioCtxRef.current;
-    const source = sourceRef.current;
-    if (!ctx || !source) return;
+  const setParam = useCallback(
+    (id: EffectId, key: string, value: ParamValue) => setEffect(id, { ...shown(id), [key]: value }, `${id}.${key}`),
+    [setEffect, shown],
+  );
 
-    const elapsed = ctx.currentTime - playStartTimeRef.current + playOffsetRef.current;
-    const duration = playDurationRef.current;
-    if (duration > 0) {
-      const pos = elapsed / duration;
-      if (pos >= 1 && !source.loop) {
+  const applyConfig = useCallback(
+    (next: ChainConfig, name: string | null) => {
+      history.set(() => normalizeConfig(next));
+      setPresetName(name);
+    },
+    [history],
+  );
+
+  const rollVibeCfg = useCallback((v: Vibe) => applyConfig(rollVibe(v), v.name), [applyConfig]);
+  const blend = useCallback(() => {
+    const b = blendVibes();
+    applyConfig(b.config, b.label);
+  }, [applyConfig]);
+
+  // ---- transport ----
+  const playPause = useCallback(() => {
+    if (!source) return;
+    if (player.playing) {
+      player.pause();
+      setPlaying(false);
+    } else {
+      player.play();
+      setPlaying(true);
+    }
+  }, [player, source]);
+
+  const restart = useCallback(() => player.seek(0), [player]);
+  const chooseTrack = useCallback(
+    (t: Track) => {
+      player.setTrack(t);
+      setTrack(t);
+    },
+    [player],
+  );
+  const toggleLoop = useCallback(
+    (on: boolean) => {
+      player.setLoop(on);
+      setLooping(on);
+    },
+    [player],
+  );
+  const toggleMono = useCallback(
+    (on: boolean) => {
+      player.setMono(on);
+      setMono(on);
+    },
+    [player],
+  );
+  const position = useCallback(() => player.position(), [player]);
+  const seconds = useCallback(() => player.seconds(), [player]);
+  const seek = useCallback((f: number) => player.seek(f), [player]);
+
+  // ---- export ----
+  const exportWav = useCallback(
+    (format: WavFormat) => {
+      if (!render || !source) return;
+      const base = source.name.replace(/\.[^.]+$/, '');
+      const tempo = config.tempo && analysis ? ` ${(analysis.bpm * (config.tempo.ratio as number)).toFixed(0)}bpm` : '';
+      download(encodeWav(render.interleaved, render.sampleRate, format), `${base} (noyze${tempo}).wav`);
+    },
+    [render, source, config.tempo, analysis],
+  );
+
+  // ---- keyboard ----
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const t = e.target as HTMLElement;
+      if (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA') return;
+      const mod = e.ctrlKey || e.metaKey;
+      if (mod && e.key.toLowerCase() === 'z') {
+        e.preventDefault();
+        if (e.shiftKey) history.redo();
+        else history.undo();
         return;
       }
-      setPlaybackPosition(pos % 1);
-    }
-    animFrameRef.current = requestAnimationFrame(updatePlaybackPosition);
-  }, []);
-
-  const teardownSource = useCallback(() => {
-    if (animFrameRef.current) {
-      cancelAnimationFrame(animFrameRef.current);
-      animFrameRef.current = null;
-    }
-    if (sourceRef.current) {
-      try { sourceRef.current.stop(); } catch { /* already stopped */ }
-      sourceRef.current.disconnect();
-      sourceRef.current = null;
-    }
-  }, []);
-
-  const stopPlayback = useCallback(() => {
-    teardownSource();
-    setIsPlaying(null);
-  }, [teardownSource]);
-
-  const playBuffer = useCallback((buffer: AudioBuffer, loop: boolean, which: 'original' | 'processed', startPosition = 0) => {
-    teardownSource();
-
-    const ctx = getAudioCtx();
-    const source = ctx.createBufferSource();
-    source.buffer = buffer;
-    source.loop = loop;
-    source.connect(ctx.destination);
-
-    const offsetSeconds = startPosition * buffer.duration;
-    playStartTimeRef.current = ctx.currentTime;
-    playOffsetRef.current = offsetSeconds;
-    playDurationRef.current = buffer.duration;
-
-    source.onended = () => {
-      if (sourceRef.current !== source) return;
-      if (!loop) {
-        sourceRef.current = null;
-        setIsPlaying(null);
-        setPlaybackPosition(0);
-        if (animFrameRef.current) {
-          cancelAnimationFrame(animFrameRef.current);
-          animFrameRef.current = null;
-        }
+      if (mod && e.key.toLowerCase() === 'y') {
+        e.preventDefault();
+        history.redo();
+        return;
+      }
+      if (mod || e.altKey) return;
+      switch (e.key) {
+        case ' ':
+          e.preventDefault();
+          playPause();
+          break;
+        case 'Home':
+          e.preventDefault();
+          restart();
+          break;
+        case 'a':
+        case 'A':
+          chooseTrack(player.current === 'original' ? 'processed' : 'original');
+          break;
+        case 'l':
+        case 'L':
+          toggleLoop(!looping);
+          break;
+        case 'm':
+        case 'M':
+          toggleMono(!mono);
+          break;
+        case 't':
+        case 'T':
+          setSelected('tempo');
+          setTapSignal((n) => n + 1);
+          break;
       }
     };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [history, playPause, restart, chooseTrack, toggleLoop, toggleMono, looping, mono, player]);
 
-    source.start(0, offsetSeconds);
-    sourceRef.current = source;
-    setIsPlaying(which);
-    animFrameRef.current = requestAnimationFrame(updatePlaybackPosition);
-  }, [getAudioCtx, teardownSource, updatePlaybackPosition]);
+  // ---- drag & drop ----
+  const onDrop = (e: React.DragEvent) => {
+    e.preventDefault();
+    setDragOver(false);
+    const f = e.dataTransfer.files[0];
+    if (f) void loadSource(f);
+  };
 
-  const makeProcessedBuffer = useCallback(() => {
-    if (!processedAudio) return null;
-    const ctx = getAudioCtx();
-    const ch = processedChannels;
-    const sr = processedSampleRate;
-    const samplesPerCh = Math.floor(processedAudio.length / ch);
-    const abuf = ctx.createBuffer(ch, samplesPerCh, sr);
-    for (let c = 0; c < ch; c++) {
-      const data = abuf.getChannelData(c);
-      for (let i = 0; i < samplesPerCh; i++) data[i] = processedAudio[i * ch + c];
-    }
-    return abuf;
-  }, [processedAudio, processedChannels, processedSampleRate, getAudioCtx]);
+  // ---- view ----
+  const def = getEffect(selected);
+  const showProcessed = track === 'processed' && render !== null;
+  const waveBuffer = showProcessed ? render.buffer : source?.buffer ?? null;
+  const waveBeats = showProcessed ? render.report.beats : analysis?.beats ?? [];
+  const waveDownbeat = showProcessed ? render.report.downbeat : analysis?.downbeat ?? 0;
+  const duration = waveBuffer?.duration ?? 0;
+  const totalBars = analysis ? Math.max(0, Math.floor((analysis.beats.length - analysis.downbeat - 1) / 4)) : 0;
 
-  // Auto-play processed audio when processing finishes
-  useEffect(() => {
-    if (!shouldAutoPlay || !processedAudio) return;
-    setShouldAutoPlay(false);
-    setActiveTrack('processed');
-    const abuf = makeProcessedBuffer();
-    if (abuf) {
-      playBuffer(abuf, isLooping, 'processed', seekPosition);
-    }
-  }, [shouldAutoPlay, processedAudio]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  // Play/pause toggle
-  const handlePlayPause = useCallback(() => {
-    if (isPlaying) {
-      stopPlayback();
-    } else {
-      if (activeTrack === 'processed') {
-        const abuf = makeProcessedBuffer();
-        if (abuf) {
-          playBuffer(abuf, isLooping, 'processed', seekPosition);
-        } else if (audioBuffer) {
-          // No processed audio yet, play original
-          playBuffer(audioBuffer, false, 'original', seekPosition);
-          setActiveTrack('original');
-        }
-      } else {
-        if (audioBuffer) {
-          playBuffer(audioBuffer, false, 'original', seekPosition);
-        }
-      }
-    }
-  }, [isPlaying, activeTrack, stopPlayback, makeProcessedBuffer, audioBuffer, isLooping, playBuffer, seekPosition]);
-
-  // A/B toggle
-  const handleToggleTrack = useCallback(() => {
-    const next = activeTrack === 'original' ? 'processed' : 'original';
-    setActiveTrack(next);
-    if (isPlaying) {
-      if (next === 'processed') {
-        const abuf = makeProcessedBuffer();
-        if (abuf) {
-          playBuffer(abuf, isLooping, 'processed', seekPosition);
-        }
-      } else if (audioBuffer) {
-        playBuffer(audioBuffer, false, 'original', seekPosition);
-      }
-    }
-  }, [activeTrack, isPlaying, makeProcessedBuffer, audioBuffer, isLooping, playBuffer, seekPosition]);
-
-  const handleExport = useCallback(() => {
-    if (!processedAudio) return;
-    const name = fileName ? fileName.replace(/\.[^.]+$/, '') : 'output';
-    exportWav(processedAudio, processedChannels, processedSampleRate, name);
-  }, [processedAudio, processedChannels, processedSampleRate, fileName]);
-
-  const handleRandomize = useCallback((config: ChainConfig, label: string) => {
-    config.seamlessLoop = isLooping;
-    setChainConfig(config);
-    setVibeLabel(label);
-  }, [isLooping]);
-
-  const handleLoadPreset = useCallback((config: ChainConfig, name: string) => {
-    setChainConfig({ ...config, seamlessLoop: isLooping });
-    setVibeLabel(name);
-  }, [isLooping]);
-
-  const handleReset = useCallback(() => {
-    stopPlayback();
-    setChainConfig(defaultConfig());
-    setVibeLabel(null);
-    setProcessedAudio(null);
-    setSeekPosition(0);
-  }, [stopPlayback]);
-
-  const handleToggleLoop = useCallback(() => {
-    setIsLooping(prev => {
-      const next = !prev;
-      setChainConfig(c => ({ ...c, seamlessLoop: next }));
-      return next;
-    });
-  }, []);
-
-  const handleSeek = useCallback((position: number) => {
-    setSeekPosition(position);
-
-    if (isPlaying === 'original' && audioBuffer) {
-      playBuffer(audioBuffer, false, 'original', position);
-    } else if (isPlaying === 'processed') {
-      const abuf = makeProcessedBuffer();
-      if (abuf) {
-        playBuffer(abuf, isLooping, 'processed', position);
-      }
-    } else {
-      setPlaybackPosition(position);
-    }
-  }, [isPlaying, audioBuffer, isLooping, playBuffer, makeProcessedBuffer]);
-
-  const handleRestart = useCallback(() => {
-    setSeekPosition(0);
-    if (isPlaying === 'original' && audioBuffer) {
-      playBuffer(audioBuffer, false, 'original', 0);
-    } else if (isPlaying === 'processed') {
-      const abuf = makeProcessedBuffer();
-      if (abuf) {
-        playBuffer(abuf, isLooping, 'processed', 0);
-      }
-    }
-  }, [isPlaying, audioBuffer, isLooping, playBuffer, makeProcessedBuffer]);
-
-  const originalData = audioBuffer ? audioBuffer.getChannelData(0) : null;
-  const processedData = processedAudio
-    ? (() => {
-        const ch = processedChannels;
-        const len = Math.floor(processedAudio.length / ch);
-        const mono = new Float32Array(len);
-        for (let i = 0; i < len; i++) mono[i] = processedAudio[i * ch];
-        return mono;
-      })()
-    : null;
-
-  const sampleRate = audioBuffer?.sampleRate || 44100;
-
-  const activeModLabels = MODIFYING_KEYS.filter(k => chainConfig[k] != null);
-  const activeMasLabels = MASTERING_KEYS.filter(k => chainConfig[k] != null);
+  let editor: React.ReactNode;
+  if (def.editor === 'tempo') {
+    editor = (
+      <TempoEditor
+        analysis={analysis}
+        analyzing={analyzing}
+        tempo={config.tempo}
+        pitch={config.pitch}
+        tempoShown={shown('tempo')}
+        pitchShown={shown('pitch')}
+        onTempo={(p) => setEffect('tempo', p, p ? 'tempo' : undefined)}
+        onPitch={(p) => setEffect('pitch', p, p ? 'pitch' : undefined)}
+        onFixBpm={fixBpm}
+        tapSignal={tapSignal}
+      />
+    );
+  } else {
+    editor = (
+      <EffectEditor
+        key={def.id}
+        def={def}
+        params={shown(selected)}
+        on={config[selected] !== null}
+        onToggle={(on) => setEffect(selected, on ? shown(selected) : null)}
+        onChange={(k, v) => setParam(selected, k, v)}
+        onReset={(p) => setEffect(selected, p)}
+        isDisabled={selected === 'master' ? isMasterTargetLocked : undefined}
+      >
+        {def.needsReference && (
+          <div className="panel flex items-center gap-3 p-3">
+            <div className="min-w-0 flex-1">
+              <div className="eyebrow mb-0.5">Reference track</div>
+              <div className="truncate text-xs">{reference ? reference.name : <span className="text-amber">None loaded: Match has nothing to aim at yet</span>}</div>
+            </div>
+            <button className="btn" onClick={() => refInput.current?.click()}>
+              <Icon.Folder /> {reference ? 'Replace' : 'Load reference'}
+            </button>
+            {reference && (
+              <button className="btn" onClick={() => void loadReference(null)} aria-label="Remove reference">
+                <Icon.Close />
+              </button>
+            )}
+          </div>
+        )}
+        {selected === 'loop' && analysis && (
+          <p className="text-2xs text-label">
+            Detected <span className="num text-text">{totalBars}</span> full bars. Bars count from the first downbeat; the start is clamped so the loop fits.
+          </p>
+        )}
+      </EffectEditor>
+    );
+  }
 
   return (
     <div
-      className="min-h-screen bg-gray-950 text-gray-200 font-mono p-4 max-w-2xl mx-auto space-y-3"
-      onDragOver={handleDragOver}
-      onDrop={handleDrop}
+      className="flex h-screen min-h-[640px] flex-col overflow-hidden bg-ink-900"
+      onDragOver={(e) => {
+        e.preventDefault();
+        setDragOver(true);
+      }}
+      onDragLeave={(e) => e.currentTarget === e.target && setDragOver(false)}
+      onDrop={onDrop}
     >
+      <input ref={fileInput} type="file" accept="audio/*,.wav,.mp3,.flac,.ogg,.m4a,.aac" hidden onChange={(e) => e.target.files?.[0] && void loadSource(e.target.files[0])} />
+      <input ref={refInput} type="file" accept="audio/*" hidden onChange={(e) => e.target.files?.[0] && void loadReference(e.target.files[0])} />
+
       {/* Header */}
-      <div className="flex items-center gap-3 flex-wrap">
-        <h1 className="text-xl font-bold tracking-widest text-white">NOYZE</h1>
-        <div className="flex-1" />
-        <button
-          onClick={() => fileInputRef.current?.click()}
-          className="px-3 py-1.5 rounded text-xs font-medium bg-gray-800 text-gray-300 hover:bg-gray-700 transition-colors border border-gray-700"
-        >
-          Load Audio
-        </button>
-        <button
-          onClick={() => refInputRef.current?.click()}
-          className="px-3 py-1.5 rounded text-xs font-medium bg-gray-800 text-gray-500 hover:text-gray-300 hover:bg-gray-700 transition-colors border border-gray-700"
-        >
-          Ref
-        </button>
-        <input ref={fileInputRef} type="file" accept="audio/*" className="hidden"
-          onChange={e => { const f = e.target.files?.[0]; if (f) handleFileLoad(f); }} />
-        <input ref={refInputRef} type="file" accept="audio/*" className="hidden"
-          onChange={e => { const f = e.target.files?.[0]; if (f) handleRefLoad(f); }} />
-      </div>
-
-      {(fileName || refFileName) && (
-        <div className="flex items-center gap-4 text-[10px] text-gray-500">
-          {fileName && <span>{fileName}</span>}
-          {refFileName && <span className="text-blue-400">ref: {refFileName}</span>}
+      <header className="flex h-12 shrink-0 items-center gap-3 border-b border-ink-400/70 bg-ink-950 px-4">
+        <div className="flex items-center gap-2">
+          <span className="h-2 w-2 rounded-full bg-mint shadow-[0_0_10px_#61DFBC]" />
+          <span className="font-mono text-sm font-semibold tracking-[0.3em]">NOYZE</span>
         </div>
-      )}
-
-      {/* Drop zone when no audio loaded */}
-      {!audioBuffer && (
-        <div className="border-2 border-dashed border-gray-800 rounded-lg p-12 text-center space-y-2">
-          <p className="text-gray-500 text-sm">Drop an audio file here to get started</p>
-          <p className="text-gray-600 text-xs">or click Load Audio above</p>
-        </div>
-      )}
-
-      {/* Waveform */}
-      <Waveform
-        original={originalData}
-        processed={processedData}
-        sampleRate={sampleRate}
-        playbackPosition={playbackPosition}
-        isFlashing={isFlashing}
-        isPlaying={isPlaying}
-        onSeek={handleSeek}
-      />
-
-      {/* Progress bar */}
-      {isProcessing && (
-        <div className="h-1 bg-gray-800 rounded-full overflow-hidden -mt-2">
-          <div
-            className="h-full bg-gradient-to-r from-teal-500 to-cyan-400 transition-all duration-200 ease-out"
-            style={{ width: `${Math.max(progress * 100, 2)}%` }}
+        <div className="mx-2 h-5 w-px bg-ink-400" />
+        <button className="btn" onClick={() => fileInput.current?.click()}>
+          <Icon.Folder /> Open
+        </button>
+        {source && (
+          <div className="min-w-0 text-xs">
+            <span className="truncate text-text">{source.name}</span>
+            <span className="num ml-2 text-dim">
+              {(source.buffer.sampleRate / 1000).toFixed(1)} kHz · {source.buffer.numberOfChannels === 1 ? 'mono' : 'stereo'}
+              {analysis && ` · ${analysis.bpm.toFixed(1)} BPM`}
+            </span>
+          </div>
+        )}
+        <div className="ml-auto flex items-center gap-1.5">
+          <VibeMenu onRoll={rollVibeCfg} onBlend={blend} />
+          <PresetMenu
+            current={presetName}
+            userPresets={userPresets}
+            onLoad={(c, name) => applyConfig(c, name)}
+            onSave={(name) => {
+              setUserPresets(saveUserPreset(name, config));
+              setPresetName(name);
+            }}
+            onDelete={(name) => setUserPresets(deleteUserPreset(name))}
           />
+          <div className="mx-1 h-5 w-px bg-ink-400" />
+          <button className="btn w-7 justify-center px-0" onClick={history.undo} disabled={!history.canUndo} title="Undo (Ctrl+Z)" aria-label="Undo">
+            <Icon.Undo />
+          </button>
+          <button className="btn w-7 justify-center px-0" onClick={history.redo} disabled={!history.canRedo} title="Redo (Ctrl+Shift+Z)" aria-label="Redo">
+            <Icon.Redo />
+          </button>
+          <div className="mx-1 h-5 w-px bg-ink-400" />
+          <Menu label={<><Icon.Download /> Export</>} disabled={!render || rendering !== null}>
+            {(close) => (
+              <div>
+                {WAV_FORMATS.map((f) => (
+                  <MenuItem key={f.id} onClick={() => (exportWav(f.id), close())} hint={f.id === 'pcm24' ? 'recommended' : undefined}>
+                    {f.label}
+                  </MenuItem>
+                ))}
+              </div>
+            )}
+          </Menu>
         </div>
-      )}
+      </header>
 
-      {/* Transport */}
-      <Transport
-        hasOriginal={!!audioBuffer}
-        hasProcessed={!!processedAudio}
-        isLooping={isLooping}
-        isPlaying={isPlaying}
-        activeTrack={activeTrack}
-        onPlayPause={handlePlayPause}
-        onToggleTrack={handleToggleTrack}
-        onExport={handleExport}
-        onRestart={handleRestart}
-        onToggleLoop={handleToggleLoop}
-      />
-
-      {/* Error banner */}
-      {errorMessage && (
-        <div className="flex items-center gap-2 p-3 rounded-lg bg-red-500/10 border border-red-500/30">
-          <span className="text-xs text-red-400 flex-1">{errorMessage}</span>
-          <button
-            onClick={() => setErrorMessage(null)}
-            className="text-red-400 hover:text-red-300 text-xs"
-          >
-            dismiss
+      {error && (
+        <div className="flex shrink-0 items-center gap-3 border-b border-hot/40 bg-hot/10 px-4 py-2 text-xs text-hot">
+          <span className="flex-1">{error}</span>
+          <button onClick={() => setError(null)} aria-label="Dismiss">
+            <Icon.Close />
           </button>
         </div>
       )}
 
-      {/* Randomizer + status */}
-      <div className="space-y-2">
-        <Randomizer
-          onRandomize={handleRandomize}
-          onReset={handleReset}
-          onToggleLoop={handleToggleLoop}
-          isLooping={isLooping}
-        />
+      {!source ? (
+        <EmptyState dragOver={dragOver} onOpen={() => fileInput.current?.click()} />
+      ) : (
+        <>
+          {/* Transport + waveform */}
+          <div className="shrink-0 border-b border-ink-400/70 bg-ink-800">
+            <Transport
+              playing={playing}
+              onPlayPause={playPause}
+              onRestart={restart}
+              track={track}
+              onTrack={chooseTrack}
+              looping={looping}
+              onLoop={toggleLoop}
+              mono={mono}
+              onMono={toggleMono}
+              levelMatch={levelMatch}
+              onLevelMatch={setLevelMatch}
+              seconds={seconds}
+              duration={duration}
+              rendering={rendering}
+              renderMs={render?.ms ?? null}
+              disabled={!source}
+            />
+            <div className="h-[200px] px-4 pb-3">
+              <div className="h-full overflow-hidden rounded border border-ink-400/60 bg-ink-950">
+                {analyzing && !analysis ? (
+                  <div className="grid h-full place-items-center text-xs text-label">Analysing tempo, beats and loudness…</div>
+                ) : (
+                  <Waveform
+                    buffer={waveBuffer}
+                    beats={waveBeats}
+                    downbeat={waveDownbeat}
+                    position={position}
+                    onSeek={seek}
+                    stale={rendering !== null}
+                    tint={showProcessed ? 'mint' : 'label'}
+                  />
+                )}
+              </div>
+            </div>
+          </div>
 
-        {/* Active effects + vibe label */}
-        <div className="flex items-center gap-2 flex-wrap min-h-[20px]">
-          {vibeLabel && <span className="text-xs text-gray-500">{vibeLabel}</span>}
-          <div className="flex-1" />
-          {activeModLabels.map(k => (
-            <span key={k} className="text-[10px] px-1.5 py-0.5 rounded bg-blue-500/20 text-blue-400">
-              {String(k).toUpperCase()}
-            </span>
-          ))}
-          {activeMasLabels.map(k => (
-            <span key={k} className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-400">
-              {String(k).toUpperCase()}
-            </span>
-          ))}
+          {/* Rack · editor · meters */}
+          <div className="grid min-h-0 flex-1 grid-cols-[260px_minmax(0,1fr)_208px]">
+            <aside className="min-h-0 overflow-y-auto border-r border-ink-400/70 bg-ink-800 p-3">
+              <Rack
+                config={config}
+                selected={selected}
+                bpm={analysis?.bpm ?? 0}
+                activeStage={rendering?.stage ?? null}
+                onSelect={setSelected}
+                onToggle={(id, on) => setEffect(id, on ? shown(id) : null)}
+              />
+            </aside>
+            <main className="min-h-0 overflow-y-auto">
+              <div className="mx-auto max-w-2xl px-8 py-6">{editor}</div>
+            </main>
+            <aside className="min-h-0 overflow-y-auto border-l border-ink-400/70 bg-ink-800 p-4">
+              <Meters
+                analyserL={player.analyserL}
+                analyserR={player.analyserR}
+                sourceLufs={analysis?.lufs ?? null}
+                sourcePeak={analysis?.truePeakDb ?? null}
+                report={render?.report ?? null}
+                matchOffsetDb={matchOffsetDb !== null && Math.abs(matchOffsetDb) >= 0.1 ? matchOffsetDb : null}
+              />
+            </aside>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+function EmptyState({ dragOver, onOpen }: { dragOver: boolean; onOpen: () => void }) {
+  return (
+    <div className="grid flex-1 place-items-center p-8">
+      <button
+        onClick={onOpen}
+        className={`group flex w-full max-w-2xl flex-col items-center gap-5 rounded border border-dashed px-10 py-16 text-center transition-colors ${
+          dragOver ? 'border-mint bg-mint-glow' : 'border-ink-400 hover:border-ink-300 hover:bg-ink-800'
+        }`}
+      >
+        <svg width="120" height="36" viewBox="0 0 120 36" className={dragOver ? 'text-mint' : 'text-ink-300 group-hover:text-label'}>
+          {Array.from({ length: 40 }, (_, i) => {
+            const h = 6 + Math.abs(Math.sin(i * 0.7) * Math.cos(i * 0.23)) * 28;
+            return <rect key={i} x={i * 3} y={18 - h / 2} width="1.6" height={h} rx="0.8" fill="currentColor" />;
+          })}
+        </svg>
+        <div>
+          <div className="text-xl font-medium tracking-tight">Drop a track to start</div>
+          <div className="mt-2 text-sm text-label">or click to choose a file · WAV, FLAC, MP3, OGG, M4A</div>
         </div>
-      </div>
-
-      {/* Preset Bar */}
-      <PresetBar config={chainConfig} onLoadPreset={handleLoadPreset} />
-
-      {/* Effect Controls */}
-      <EffectControls
-        config={chainConfig}
-        onChange={setChainConfig}
-        hasReference={!!referenceBuffer}
-      />
+        <div className="grid grid-cols-3 gap-6 pt-2 text-left text-xs text-label">
+          <div>
+            <div className="mb-1 text-text">Change the BPM</div>
+            Detects tempo and beats, then retimes with pitch held, or tape-style.
+          </div>
+          <div>
+            <div className="mb-1 text-text">Shape the sound</div>
+            EQ, punch, saturation, air, glue, tape, delay, reverb, width.
+          </div>
+          <div>
+            <div className="mb-1 text-text">Master it</div>
+            LUFS loudness with a true-peak limiter. Level-matched A/B.
+          </div>
+        </div>
+        <div className="text-2xs text-dim">Everything runs locally in your browser. Nothing is uploaded.</div>
+      </button>
     </div>
   );
 }
