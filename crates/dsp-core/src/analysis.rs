@@ -17,7 +17,19 @@ pub struct OnsetEnvelope {
     /// Low-band (< 150 Hz) flux per frame, for downbeat estimation.
     pub low: Vec<f32>,
     pub hop: usize,
-    pub frame: usize,
+}
+
+impl OnsetEnvelope {
+    /// Sample position of the onset that frame `t` responds to. The signal has
+    /// one frame of lead-in, so frame `t` ends at sample `t * hop`, and
+    /// log-spectral flux peaks as an attack enters the window's newest hop.
+    pub fn sample(&self, t: usize) -> usize {
+        (t * self.hop).saturating_sub(self.hop / 2)
+    }
+
+    pub fn frame_at(&self, sample: usize) -> usize {
+        ((sample + self.hop / 2) / self.hop).min(self.strength.len().saturating_sub(1))
+    }
 }
 
 const MIN_BPM: f32 = 55.0;
@@ -27,8 +39,17 @@ pub fn onset_envelope(mono: &[f32], sr: u32) -> OnsetEnvelope {
     let frame = if sr > 64_000 { 4096 } else { 2048 };
     let hop = ((sr as f32 * 512.0 / 44_100.0).round() as usize).max(64);
     let bins = frame / 2 + 1;
+    // One frame of lead-in lets an attack on the very first sample register.
+    // Short clips are usually loops, so the lead-in is the clip's own ending:
+    // the first beat then reads exactly as it sounds when the clip repeats.
+    let mut padded = vec![0.0f32; frame + mono.len()];
+    if mono.len() >= frame {
+        padded[..frame].copy_from_slice(&mono[mono.len() - frame..]);
+    }
+    padded[frame..].copy_from_slice(mono);
+    let mono = &padded[..];
     if mono.len() < frame + hop {
-        return OnsetEnvelope { strength: vec![], low: vec![], hop, frame };
+        return OnsetEnvelope { strength: vec![], low: vec![], hop };
     }
     let frames = (mono.len() - frame) / hop + 1;
 
@@ -53,9 +74,13 @@ pub fn onset_envelope(mono: &[f32], sr: u32) -> OnsetEnvelope {
     let mut cur = vec![0.0f32; nb];
     let mut flux = vec![0.0f32; frames];
     let mut low = vec![0.0f32; frames];
+    // (first frame whose window holds audio after digital silence, frame of that audio's first sample)
+    let mut starts: Vec<(usize, usize)> = Vec::new();
+    let mut prev_silent = false; // frame 0 has no predecessor and no flux
 
     for t in 0..frames {
         let s = t * hop;
+        let audible = mono[s..s + frame].iter().position(|x| x.abs() >= 1e-5);
         for i in 0..frame {
             buf[i] = mono[s + i] * win[i];
         }
@@ -78,7 +103,32 @@ pub fn onset_envelope(mono: &[f32], sr: u32) -> OnsetEnvelope {
             flux[t] = f / nb as f32;
             low[t] = lf / low_bands as f32;
         }
+        if let (true, Some(i)) = (prev_silent, audible) {
+            let first_sample = (s + i).saturating_sub(frame);
+            starts.push((t, (first_sample + hop / 2) / hop));
+        }
+        prev_silent = audible.is_none();
         std::mem::swap(&mut prev, &mut cur);
+    }
+
+    // While the window fills with audio after digital silence (the clip start,
+    // or a gap), flux measures the noise floor, not an attack: a clip cut
+    // mid-note would show its strongest onset at 0:00 and drag the grid there.
+    // Those frames become one ordinary onset where the audio begins, so a start
+    // on the beat still counts and one off the beat is outvoted by the grid.
+    let filling = |t: usize| starts.iter().any(|&(t0, _)| t >= t0 && t < t0 + frame / hop);
+    if !starts.is_empty() {
+        for series in [&mut flux, &mut low] {
+            for (t, v) in series.iter_mut().enumerate() {
+                if filling(t) {
+                    *v = 0.0;
+                }
+            }
+            let ordinary = median_peak(series);
+            for &(_, at) in &starts {
+                series[at] = series[at].max(ordinary);
+            }
+        }
     }
 
     // Remove slow trends (crescendos) with a ~1 s moving average, rectify, normalize.
@@ -99,7 +149,22 @@ pub fn onset_envelope(mono: &[f32], sr: u32) -> OnsetEnvelope {
     if sd > 1e-9 {
         strength.iter_mut().for_each(|x| *x /= sd);
     }
-    OnsetEnvelope { strength, low, hop, frame }
+    OnsetEnvelope { strength, low, hop }
+}
+
+/// The median height of the local maxima that rise above the mean: the size
+/// of an ordinary onset in this material.
+fn median_peak(x: &[f32]) -> f32 {
+    let mean = x.iter().sum::<f32>() / x.len().max(1) as f32;
+    let mut peaks: Vec<f32> = (1..x.len().saturating_sub(1))
+        .filter(|&t| x[t] > mean && x[t] > x[t - 1] && x[t] >= x[t + 1])
+        .map(|t| x[t])
+        .collect();
+    if peaks.is_empty() {
+        return mean;
+    }
+    peaks.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    peaks[peaks.len() / 2]
 }
 
 fn autocorrelation(o: &[f32], max_lag: usize) -> Vec<f32> {
@@ -118,11 +183,16 @@ fn autocorrelation(o: &[f32], max_lag: usize) -> Vec<f32> {
         .collect()
 }
 
-/// Returns (period in frames, confidence 0..1).
-fn estimate_period(o: &[f32], frames_per_sec: f32) -> (f32, f32) {
+/// Returns (period in frames, confidence 0..1), or None when the clip is too
+/// short to hold two beats at any tempo in range.
+fn estimate_period(o: &[f32], frames_per_sec: f32) -> Option<(f32, f32)> {
     let lag_of = |bpm: f32| 60.0 * frames_per_sec / bpm;
     let min_lag = lag_of(MAX_BPM).floor().max(1.0) as usize;
-    let max_lag = lag_of(MIN_BPM).ceil() as usize;
+    // A period is only evidenced if it repeats at least once inside the clip.
+    let max_lag = (lag_of(MIN_BPM).ceil() as usize).min(o.len() / 2);
+    if max_lag <= min_lag {
+        return None;
+    }
     let ac = autocorrelation(o, 2 * max_lag + 2);
     let at = |l: f32| -> f32 {
         let i = l.floor() as usize;
@@ -160,7 +230,7 @@ fn estimate_period(o: &[f32], frames_per_sec: f32) -> (f32, f32) {
     } else {
         0.0
     };
-    (period, (confidence * 2.5).min(1.0))
+    Some((period, (confidence * 2.5).min(1.0)))
 }
 
 /// Ellis (2007) dynamic-programming beat tracker. Returns beat frame indices.
@@ -204,6 +274,17 @@ fn track_beats(o: &[f32], period: f32) -> Vec<usize> {
         beats.push(t);
     }
     beats.reverse();
+    // The path extends past the music at either end through frames with no
+    // onset: an empty frame one period after the last beat scores almost as
+    // well as the beat itself. Drop such end beats (as librosa does); on a
+    // short loop a phantom beat at the very end would also skew the tempo.
+    let weak = 0.5 * (o.iter().map(|x| x * x).sum::<f32>() / n as f32).sqrt();
+    while beats.len() > 2 && o[beats[beats.len() - 1]] < weak {
+        beats.pop();
+    }
+    while beats.len() > 2 && o[beats[0]] < weak {
+        beats.remove(0);
+    }
     beats
 }
 
@@ -244,7 +325,7 @@ fn snap_to_attacks(mono: &[f32], beats: &mut [usize], radius: usize, sr: u32) {
 }
 
 fn least_squares_period(beats: &[usize]) -> Option<f64> {
-    if beats.len() < 4 {
+    if beats.len() < 2 {
         return None;
     }
     let n = beats.len() as f64;
@@ -281,26 +362,23 @@ pub fn analyze(st: &Stereo, sr: u32, bpm_hint: Option<f32>) -> Analysis {
         true_peak_db: tp,
         duration,
     };
-    if env.strength.len() < (fps * 3.0) as usize {
-        return out;
-    }
-
-    let (period, confidence) = match bpm_hint {
-        Some(bpm) if bpm > 20.0 => (60.0 * fps / bpm, 1.0),
+    let estimate = match bpm_hint {
+        Some(bpm) if bpm > 20.0 => Some((60.0 * fps / bpm, 1.0)),
         _ => estimate_period(&env.strength, fps),
     };
+    let Some((period, confidence)) = estimate else {
+        return out;
+    };
     let frames = track_beats(&env.strength, period);
-    if frames.len() < 4 {
+    if frames.len() < 2 {
         out.bpm = 60.0 * fps / period;
         out.confidence = confidence;
         return out;
     }
 
-    // Frame t measures the change into the frame centred at t*hop + frame/2.
-    let offset = env.frame / 2;
     let mut beats: Vec<usize> = frames
         .iter()
-        .map(|&t| (t * env.hop + offset).min(st.len().saturating_sub(1)))
+        .map(|&t| env.sample(t).min(st.len().saturating_sub(1)))
         .collect();
     snap_to_attacks(&mono, &mut beats, env.hop, sr);
     beats.dedup();
@@ -312,10 +390,10 @@ pub fn analyze(st: &Stereo, sr: u32, bpm_hint: Option<f32>) -> Analysis {
         let z = (b + env.hop * 4).min(mono.len());
         mono[a..z].iter().any(|x| x.abs() > floor)
     };
-    while beats.len() > 4 && !loud(beats[0]) {
+    while beats.len() > 2 && !loud(beats[0]) {
         beats.remove(0);
     }
-    while beats.len() > 4 && !loud(*beats.last().unwrap()) {
+    while beats.len() > 2 && !loud(*beats.last().unwrap()) {
         beats.pop();
     }
 
@@ -329,7 +407,7 @@ pub fn analyze(st: &Stereo, sr: u32, bpm_hint: Option<f32>) -> Analysis {
     // Downbeat: the beat phase (mod 4) with the most low-band onset energy.
     let mut phase_score = [0.0f32; 4];
     for (i, &b) in beats.iter().enumerate() {
-        let t = (b.saturating_sub(offset) / env.hop).min(env.low.len() - 1);
+        let t = env.frame_at(b);
         let a = t.saturating_sub(2);
         let z = (t + 3).min(env.low.len());
         let e = env.low[a..z].iter().cloned().fold(0.0f32, f32::max);

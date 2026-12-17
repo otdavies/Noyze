@@ -61,22 +61,35 @@ fn render(ch: &[f32], seg: &Segment, extra: usize, sr: u32) -> Vec<f32> {
 
 pub fn process(st: &Stereo, sr: u32, cfg: &BeatsConfig, tl: &Timeline) -> Stereo {
     let n = st.len();
-    if tl.beats.len() < 5 {
+    if tl.beats.len() < 2 || tl.bpm <= 0.0 {
         return st.clone();
     }
     let parts = (1.0 / cfg.division.clamp(0.125, 2.0)).round().max(1.0) as usize;
     // Boundaries sit slightly before the detected beat so attacks stay inside their slice.
     let pre = (sr as f32 * 0.004) as usize;
+    let edge = |b: usize| b.saturating_sub(pre);
+
+    // The last beat lasts a beat too, so the grid gets a closing edge one
+    // period after it. A clip that ends within that beat (a loop cut on the
+    // bar) closes at the end of the audio instead.
+    let period = (60.0 * sr as f64 / tl.bpm as f64) as usize;
+    let last_beat = tl.beats[tl.beats.len() - 1];
+    let closes_clip = last_beat + period >= n.saturating_sub(period / 8);
+    let mut edges: Vec<usize> = tl.beats.iter().map(|&b| edge(b)).collect();
+    edges.push(edge(last_beat + period));
 
     let mut bounds: Vec<(usize, usize)> = Vec::new(); // (sample, beat index)
-    for w in tl.beats.windows(2).enumerate() {
-        let (bi, pair) = w;
-        let (a, b) = (pair[0].saturating_sub(pre), pair[1].saturating_sub(pre));
+    for (bi, pair) in edges.windows(2).enumerate() {
+        let (a, b) = (pair[0], pair[1]);
         for p in 0..parts {
-            bounds.push((a + (b - a) * p / parts, bi));
+            let at = a + (b - a) * p / parts;
+            if at < n {
+                bounds.push((at, bi));
+            }
         }
     }
-    bounds.push((tl.beats[tl.beats.len() - 1].saturating_sub(pre), tl.beats.len() - 1));
+    let close = if closes_clip { n } else { edges[edges.len() - 1] };
+    bounds.push((close, tl.beats.len() - 1));
     bounds.dedup_by_key(|b| b.0);
 
     let mut rng = Rng::new(cfg.seed as u64);

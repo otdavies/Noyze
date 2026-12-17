@@ -23,7 +23,7 @@ Flow: file → `decodeAudioData` → `DspClient.setSource` (channels sent to the
 ## Build & Run
 
 ```bash
-cd crates/dsp-core && cargo test --release          # native DSP tests (16)
+cd crates/dsp-core && cargo test --release          # native DSP tests (20)
 cd crates/dsp-core && wasm-pack build --target web --release   # web/ imports pkg/
 cd web && npm install && npm run dev
 cd web && npm test                                  # registry, protocol, WAV, real-WASM contract

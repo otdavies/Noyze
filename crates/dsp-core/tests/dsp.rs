@@ -205,6 +205,76 @@ fn beats_preserve_length() {
     assert_eq!(out.len(), st.len());
 }
 
+/// Max distance (ms) from each beat to the nearest true beat, for a clip cut at `start`.
+fn grid_error_ms(a: &Analysis, bpm: f32, start: usize) -> f32 {
+    let period = 60.0 / bpm * SR as f32;
+    a.beats
+        .iter()
+        .map(|&b| {
+            let x = (b as usize + start) as f32;
+            (x - (x / period).round() * period).abs() * 1000.0 / SR as f32
+        })
+        .fold(0.0, f32::max)
+}
+
+#[test]
+fn short_loops_get_a_full_grid() {
+    // Loops of half a bar to two bars: every beat from the first sample, at the right tempo.
+    for bpm in [100.0f32, 128.0, 160.0] {
+        for beats in [2usize, 4, 8] {
+            let a = analyze(&groove(bpm, beats as f32 * 60.0 / bpm, SR), SR, None);
+            println!("{bpm} bpm x {beats} beats -> {:.2} bpm, beats {:?}", a.bpm, a.beats);
+            assert!((a.bpm - bpm).abs() < 0.5, "{bpm} bpm, {beats} beats: got {}", a.bpm);
+            assert_eq!(a.beats.len(), beats, "{bpm} bpm, {beats} beats");
+            assert!(a.beats[0] < SR / 500, "first beat at {}", a.beats[0]);
+            assert!(grid_error_ms(&a, bpm, 0) < 2.0);
+        }
+    }
+}
+
+#[test]
+fn clips_cut_off_the_beat_keep_their_grid() {
+    // The clip start is not an attack, so it must not pull a beat to 0:00.
+    let bpm = 128.0f32;
+    let period = 60.0 / bpm * SR as f32;
+    let source = groove(bpm, 8.0, SR);
+    for frac in [0.25f32, 0.37, 0.6] {
+        let start = ((1.0 + frac) * period) as usize;
+        let a = analyze(&source.slice(start, start + (4.0 * period) as usize), SR, None);
+        assert!((a.bpm - bpm).abs() < 0.5, "offset {frac}: got {}", a.bpm);
+        assert_eq!(a.beats.len(), 4, "offset {frac}");
+        assert!(grid_error_ms(&a, bpm, start) < 2.0, "offset {frac}: beats {:?}", a.beats);
+    }
+}
+
+#[test]
+fn leading_silence_is_not_a_beat() {
+    let g = groove(120.0, 8.0, SR);
+    let lead = SR as usize / 2;
+    let pad = |c: &[f32]| [vec![0.0; lead], c.to_vec()].concat();
+    let a = analyze(&Stereo::new(pad(&g.l), pad(&g.r)), SR, None);
+    assert!((a.bpm - 120.0).abs() < 0.5);
+    assert!((a.beats[0] as i64 - lead as i64).abs() < (SR / 500) as i64, "first beat {}", a.beats[0]);
+}
+
+#[test]
+fn beats_edit_every_beat_of_a_one_bar_loop() {
+    let bpm = 128.0f32;
+    let mut st = groove(bpm, 4.0 * 60.0 / bpm, SR);
+    st.scale(0.5 / st.peak());
+    let a = analyze(&st, SR, None);
+    let cfg = config(json!({ "beats": { "division": 1, "shuffle": 0, "reverse": 1, "stutter": 0, "half": 0, "seed": 2 } }));
+    let (out, _) = render(&st, &cfg, &a);
+    assert_eq!(out.len(), st.len());
+    let period = (60.0 / bpm * SR as f32) as usize;
+    // Beats 2-4 are never spared (only downbeats are), and the last one runs to the end of the clip.
+    for beat in 1..4 {
+        let (from, to) = (beat * period + period / 4, (beat + 1) * period - period / 4);
+        let moved = (from..to).filter(|&i| (out.l[i] - st.l[i]).abs() > 1e-3).count();
+        assert!(moved > (to - from) / 2, "beat {beat} untouched ({moved} of {} samples changed)", to - from);
+    }
+}
+
 #[test]
 fn loudness_reference() {
     // Full-scale 1 kHz sine in both channels reads ~0 LUFS (BS.1770: -3.01 per channel).
